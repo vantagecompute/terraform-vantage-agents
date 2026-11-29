@@ -4,14 +4,21 @@
 #
 # A connection alone does not prove the reboot happened: on a slow shutdown SSH
 # can still answer from the old boot. So this waits for a new boot ID.
+#
+# Bounded by the wall clock, not by a count of sleeps: every SSH call runs under
+# timeout(1), because ConnectTimeout bounds only the connection and a session
+# that stalls after connecting would otherwise stop the loop altogether.
 set -euo pipefail
 user=$1 host=$2 port=$3 key=$4
-ssh_vm() { ssh -p "$port" -i "$key" -o ConnectTimeout=5 -o BatchMode=yes "$user@$host" "$@"; }
+deadline=$((SECONDS + 300))
+ssh_vm() {
+  timeout 15 ssh -p "$port" -i "$key" -o ConnectTimeout=5 -o BatchMode=yes \
+    -o ServerAliveInterval=5 -o ServerAliveCountMax=2 "$user@$host" "$@"
+}
 
 before=$(ssh_vm cat /proc/sys/kernel/random/boot_id)
 ssh_vm 'sudo systemctl reboot' || true
-now=""
-for _ in $(seq 1 60); do
+while [ "$SECONDS" -lt "$deadline" ]; do
   now=$(ssh_vm cat /proc/sys/kernel/random/boot_id 2>/dev/null || true)
   if [ -n "$now" ] && [ "$now" != "$before" ]; then
     echo "the VM is up in a new boot"
