@@ -33,5 +33,5 @@ test user host port key:
     ssh -p {{port}} -i {{key}} {{user}}@{{host}} 'sudo bash -s' < tests/stage_old_build.sh
     cd tests && ! TF_VAR_vref_agent_version=0.1.4-tokenfile TF_VAR_host={{host}} TF_VAR_ssh_port={{port}} TF_VAR_ssh_user={{user}} TF_VAR_ssh_private_key="$(cat {{key}})" terraform apply -auto-approve -input=false -no-color > old-build.log 2>&1
     grep -q 'vantage-agents: the vref-agent build 0.1.4-tokenfile .* does not read VREF_AGENT_SLURM_TOKEN_KEY_FILE' tests/old-build.log
-    grep -q 'Nothing on the node was changed' tests/old-build.log
+    grep -q 'vref-agent was left as it was' tests/old-build.log
     ssh -p {{port}} -i {{key}} {{user}}@{{host}} 'sudo bash -s' < tests/verify_old_build.sh

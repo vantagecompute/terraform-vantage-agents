@@ -10,7 +10,8 @@ get_token
 
 fetch_binary vref-agent "$VREF_AGENT_VERSION"
 
-# Before anything on the node changes, and whether or not the binary is being
+# Before anything of vref-agent's changes (the reconciler, installed before it,
+# is not this check's to protect), and whether or not the binary is being
 # replaced: a rerun with an unchanged pin keeps the installed build, and if that
 # build cannot sign its own Slurm tokens, switching its settings to the key file
 # and removing the token it reads would stop it reporting jobs while the apply
@@ -18,7 +19,7 @@ fetch_binary vref-agent "$VREF_AGENT_VERSION"
 help=$("$STAGED" --help 2>&1 || true)
 case $help in
   *VREF_AGENT_SLURM_TOKEN_KEY_FILE*) ;;
-  *) die "the vref-agent build $VREF_AGENT_VERSION that the artifact CDN served does not read VREF_AGENT_SLURM_TOKEN_KEY_FILE, so it cannot sign its own Slurm tokens and this module no longer mints one for it. Nothing on the node was changed. Set vref_agent_version to a release that does, or set install_vref_agent to false." ;;
+  *) die "the vref-agent build $VREF_AGENT_VERSION that the artifact CDN served does not read VREF_AGENT_SLURM_TOKEN_KEY_FILE, so it cannot sign its own Slurm tokens and this module no longer mints one for it. vref-agent was left as it was: its settings, token and token timer are untouched. Set vref_agent_version to a release that does, or set install_vref_agent to false." ;;
 esac
 
 if [ "$NEEDS_INSTALL" = 1 ]; then
