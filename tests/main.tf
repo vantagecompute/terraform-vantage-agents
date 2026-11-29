@@ -8,6 +8,25 @@ variable "ssh_private_key" {
   sensitive = true
 }
 
+# Unset follows the release track. The upgrade check sets it to a build that
+# cannot sign its own Slurm tokens.
+variable "vref_agent_version" {
+  type    = string
+  default = null
+}
+
+# Unset leaves the module's own defaults in force, which is what the baseline
+# apply exercises. The private CA check sets both.
+variable "slurmrestd_url" {
+  type    = string
+  default = null
+}
+
+variable "slurmrestd_tls_ca_file" {
+  type    = string
+  default = null
+}
+
 module "agents" {
   source = "../"
 
@@ -25,4 +44,8 @@ module "agents" {
   ldap_organization_id = "org-123"
   ldap_bind_password   = "bind-password"
   vref_api_url         = "https://vref.example.test"
+  vref_agent_version   = var.vref_agent_version
+
+  slurmrestd_url         = var.slurmrestd_url
+  slurmrestd_tls_ca_file = var.slurmrestd_tls_ca_file
 }

@@ -1,7 +1,7 @@
 #!/bin/bash
 # vref-agent: a timer-driven pass, installed by its own systemd-setup. It reads
-# slurmrestd with a Slurm token for its own user, which this script mints and
-# refreshes on a timer (the agent never mints one itself).
+# slurmrestd the way slurm-accounts-reconciler does: with tokens it signs
+# itself, using its own copy of the Slurm token signing key.
 # shellcheck disable=SC1091
 . "$(dirname "$0")/lib.sh"
 
@@ -10,10 +10,16 @@ get_token
 
 fetch_binary vref-agent "$VREF_AGENT_VERSION"
 
-# The Slurm identity vref-agent reads as.
-if ! id -u "$VREF_SLURM_IDENTITY" >/dev/null 2>&1; then
-  useradd --system --no-create-home --shell /usr/sbin/nologin "$VREF_SLURM_IDENTITY"
-fi
+# Before anything on the node changes, and whether or not the binary is being
+# replaced: a rerun with an unchanged pin keeps the installed build, and if that
+# build cannot sign its own Slurm tokens, switching its settings to the key file
+# and removing the token it reads would stop it reporting jobs while the apply
+# reports success. The verified download is the build in question either way.
+help=$("$STAGED" --help 2>&1 || true)
+case $help in
+  *VREF_AGENT_SLURM_TOKEN_KEY_FILE*) ;;
+  *) die "the vref-agent build $VREF_AGENT_VERSION that the artifact CDN served does not read VREF_AGENT_SLURM_TOKEN_KEY_FILE, so it cannot sign its own Slurm tokens and this module no longer mints one for it. Nothing on the node was changed. Set vref_agent_version to a release that does, or set install_vref_agent to false." ;;
+esac
 
 if [ "$NEEDS_INSTALL" = 1 ]; then
   # The vref-agent build the CDN served up to 0.1.3 is the older cloud-side
@@ -28,15 +34,24 @@ if [ "$NEEDS_INSTALL" = 1 ]; then
 fi
 record_lock vref-agent "$VREF_AGENT_VERSION" "$SHA"
 
+# vref-agent gets its own copy of the Slurm token signing key, after
+# systemd-setup, which creates the vref-agent group and its directory.
+install_file "$JWT_KEY_FILE" "$VREF_KEY_COPY" 0640 root vref-agent
+install_key_sync
 install_file "$HERE/vref-agent.env" "$VREF_DIR/env" 0600 root root
-install_file "$HERE/vref-agent-slurm-token.sh" "$VREF_TOKEN_SCRIPT" 0750 root root
-install_file "$HERE/vref-agent-slurm-token.service" /etc/systemd/system/vref-agent-slurm-token.service 0644 root root
-install_file "$HERE/vref-agent-slurm-token.timer" /etc/systemd/system/vref-agent-slurm-token.timer 0644 root root
+
+# Earlier releases of this module minted a Slurm token for a vrefagent user on
+# a timer. The agent signs its own now, so remove the timer, its units, the
+# script and the last token from a node one of them installed. The vrefagent
+# user is left alone: it may hold an accounting association the site gave it.
+if [ -e /etc/systemd/system/vref-agent-slurm-token.timer ]; then
+  systemctl disable --now vref-agent-slurm-token.timer || true
+fi
+rm -f /etc/systemd/system/vref-agent-slurm-token.timer \
+  /etc/systemd/system/vref-agent-slurm-token.service \
+  /usr/local/sbin/vref-agent-slurm-token \
+  "$VREF_DIR/slurm.token"
 
 systemctl daemon-reload
-
-[ -e "$VREF_TOKEN_FILE" ] || "$VREF_TOKEN_SCRIPT"
-
-systemctl enable --now vref-agent-slurm-token.timer
 systemctl enable --now vref-agent.timer vref-agent.path
 say "vref-agent is installed"

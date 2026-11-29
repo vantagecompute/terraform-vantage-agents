@@ -22,7 +22,7 @@ It does not install Slurm, MariaDB, InfluxDB or SSSD. The node must already run 
 - `curl`, `python3` and `systemd` on the node (a stock Ubuntu 26.04 server has them).
 - A Vantage cluster and its Keycloak client credentials. The client ID is the cluster ID.
 - Outbound HTTPS from the node to the artifact CDN, the Keycloak realm, the Vantage API and vref-api.
-- A Slurm that lets the `vrefagent` user see every user's jobs: no `PrivateData=jobs` in `slurm.conf`, and either none in `slurmdbd.conf` or `vrefagent` as an accounting operator.
+- A Slurm whose `slurm` user (`slurm_user`, the user slurmctld runs as) sees every user's jobs, which it does unless that variable names another user. vref-agent reads jobs as that user.
 
 ## Usage
 
@@ -81,11 +81,10 @@ Optional:
 | `reconciler_version` | `release_track` | Reconciler version. Pin it in production. |
 | `vref_agent_version` | `release_track` | vref-agent version. Pin it in production. |
 | `presence_agent_version` | `release_track` | Presence agent version. Pin it in production. |
-| `slurmrestd_url` | `http://127.0.0.1:6820` | The cluster's slurmrestd. |
-| `slurm_user` | `slurm` | The user slurmctld runs as. |
+| `slurmrestd_url` | `http://127.0.0.1:6820` | The cluster's slurmrestd. With vref-agent installed: `https`, or `http` on the node's loopback address. |
+| `slurmrestd_tls_ca_file` | empty | Path on the node of a PEM bundle to verify an `https` slurmrestd with, for a cluster whose Slurm TLS chains to its own authority. |
+| `slurm_user` | `slurm` | The user slurmctld runs as. The reconciler and vref-agent sign their Slurm tokens for it. Not `root`. |
 | `vref_container_engine` | empty | `pyxis` or `apptainer`; leave empty when the cluster runs neither. |
-| `slurm_token_lifespan` | `604800` | Seconds a vref-agent Slurm token lives. |
-| `slurm_token_refresh` | `daily` | A systemd `OnCalendar` value for re-minting it. |
 
 The output `installed_components` lists what the module installed.
 
@@ -99,14 +98,15 @@ The module records what it installed, one line per binary (name, requested versi
 
 The checksum comes from the same CDN as the binary, so it catches a damaged download, not a compromised CDN.
 
-For vref-agent the module also creates a `vrefagent` system user and mints a Slurm token for it with `scontrol token`, then refreshes it on a systemd timer, because the agent reads that token on every call and never mints one itself. The slurmctld wake-up hook is not wired: that means editing `slurm.conf`, which belongs to whoever owns your Slurm configuration.
+vref-agent reads Slurm the way the reconciler does: the module gives it its own copy of the Slurm JWT signing key (`/etc/vantage/vref-agent/jwt_hs256.key`, `0640 root:vref-agent`), and it signs its own short-lived tokens for `slurm_user`, so nothing mints or refreshes a token for it. Slurm wants its key readable by its own user alone, so each agent signs with a copy, and a path unit (`vantage-agents-jwt-key-sync.path`) re-copies the key to both agents whenever Slurm's changes: after a key rotation their tokens are accepted again within minutes, with nothing to apply. It refreshes the copies the module made and never creates one, so an agent that was not set up to sign is never handed the key. A node installed by an earlier release of this module has its `vref-agent-slurm-token` timer, script and token file removed; the `vrefagent` user is left in place. The slurmctld wake-up hook is not wired: that means editing `slurm.conf`, which belongs to whoever owns your Slurm configuration.
 
 ## Things to know
 
 - **The release track is not tracked.** Terraform cannot see that the CDN's `0.1` (or `latest`) moved, so it does not reinstall. Pin versions, and to pick up a new release on the track run `terraform apply -replace='module.vantage_agents.terraform_data.reconciler'` (and the same for the others).
 - **Protect your state.** Terraform stores the client secret and the LDAP password in its state file, even though the variables are `sensitive`. Use an encrypted remote backend or restrict access to the state.
 - **`terraform destroy` does not uninstall.** It forgets the resources and leaves the agents on the node.
-- **vref-agent needs 0.1.5 or newer.** Releases from 0.1.5 include the on-cluster agent and its `systemd-setup` command. The older 0.1.3 build is the cloud-side agent and has none, so the install script stops with a clear message. Set `install_vref_agent = false` to leave it out.
+- **vref-agent needs a release that signs its own Slurm tokens.** Before it changes anything, and whether or not the binary is being replaced, the install script asks the build whether it reads `VREF_AGENT_SLURM_TOKEN_KEY_FILE`. When it does not, the apply fails with a clear message and the node keeps its settings, token and token timer: an older build only reads a token something else minted, and the module no longer mints one. Set `install_vref_agent = false` to leave it out.
+- **Two services hold the signing key.** A copy of the JWT key lets its holder sign a Slurm token for any user. Treat the `slurm-accounts-reconciler` and `vref-agent` groups as you treat access to the key itself.
 - **The LDAP base DN is fixed** to `dc=vantagecompute,dc=ai`, so the reconciler works against the Vantage-hosted directory only.
 - **Image helper.** When the node has `/opt/vantage/bin/slurm-accounts-reconciler-identity` (the Vantage image does), the reconciler runs it before it starts, so the Slurm user is an accounting operator.
 

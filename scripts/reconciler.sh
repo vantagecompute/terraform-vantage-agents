@@ -16,6 +16,7 @@ record_lock slurm-accounts-reconciler "$RECONCILER_VERSION" "$SHA"
 
 # The reconciler gets its own copy of the Slurm token signing key.
 install_file "$JWT_KEY_FILE" "$RECONCILER_KEY_COPY" 0640 root slurm-accounts-reconciler
+install_key_sync
 install_file "$HERE/slurm-accounts-reconciler.env" "$RECONCILER_DIR/env" 0600 root root
 
 # Order the reconciler after the Slurm daemons. When the image ships its
