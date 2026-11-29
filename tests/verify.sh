@@ -40,6 +40,13 @@ check "first setting of the reconciler env is on its own line" bash -c "sed -n 2
 check "first setting of the vref-agent env is on its own line" bash -c "sed -n 2p /etc/vantage/vref-agent/env | grep -q '^VREF_AGENT_API_URL='"
 check "first setting of the presence env is on its own line" bash -c "sed -n 2p /etc/vantage/cluster-presence-agent/env | grep -q '^CLUSTER_PRESENCE_AGENT_OIDC_DOMAIN='"
 
+# The test sets neither slurmrestd_url nor slurmrestd_tls_ca_file, so both
+# agents get the module's defaults: slurmrestd on loopback, and no CA bundle.
+check "vref-agent reads the default loopback slurmrestd" grep -qxF 'VREF_AGENT_SLURMRESTD_URL="http://127.0.0.1:6820"' /etc/vantage/vref-agent/env
+check "the reconciler reads the default loopback slurmrestd" grep -qxF 'SLURM_ACCOUNTS_RECONCILER_SLURM_REST_URL="http://127.0.0.1:6820"' /etc/vantage/slurm-accounts-reconciler/env
+check "vref-agent is given no CA bundle by default" bash -c '! grep -q TLS_CA_FILE /etc/vantage/vref-agent/env'
+check "the reconciler is given no CA bundle by default" bash -c '! grep -q TLS_CA_FILE /etc/vantage/slurm-accounts-reconciler/env'
+
 # The test pins nothing, so every binary follows the default release track.
 for name in slurm-accounts-reconciler vref-agent cluster-presence-agent; do
   check "$name follows the 0.1 track" grep -Eq "^$name 0[.]1 [0-9a-f]{64}\$" /etc/vantage/artifacts.lock
