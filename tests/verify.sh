@@ -58,6 +58,7 @@ done
 check "the reconciler is running" systemctl is-active slurm-accounts-reconciler.service
 check "the key sync path unit is enabled" systemctl is-enabled vantage-agents-jwt-key-sync.path
 check "the key sync path unit is watching" systemctl is-active vantage-agents-jwt-key-sync.path
+check "the key sync also runs at boot" systemctl is-enabled vantage-agents-jwt-key-sync.service
 
 # Rotate Slurm's key the way a site does, by replacing the file, and expect both
 # agents' copies to follow without anything being applied again.

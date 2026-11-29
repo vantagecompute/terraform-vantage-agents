@@ -151,7 +151,8 @@ install_file() {
 # signs, and nothing here would notice, because Terraform reruns a component
 # only when its inputs change and the key on the node is not one of them.
 #
-# So a path unit watches Slurm's key and a oneshot service re-copies it. The
+# So a path unit watches Slurm's key and a oneshot service re-copies it, and the
+# same service runs once at boot for a key replaced while nothing was watching. The
 # agents read their copy whenever they sign, so a rotation reaches them within
 # minutes and needs no restart. It refreshes the copies the installers made and
 # never creates one. Idempotent, and installed by every component that holds a
@@ -191,10 +192,20 @@ SYNC
 # Managed by Terraform (module terraform-vantage-agents).
 [Unit]
 Description=Copy the Slurm token signing key to the Vantage agents that sign with it
+# Once at boot as well as on every change the path unit sees. A path unit only
+# reports changes made while it is watching, so a key replaced while the node
+# was down, or before the watcher started, would otherwise never be copied.
+# After the watcher, so a change between this run and the watcher starting is
+# still caught by one of the two.
+After=vantage-agents-jwt-key-sync.path
+Wants=vantage-agents-jwt-key-sync.path
 
 [Service]
 Type=oneshot
 ExecStart=$script
+
+[Install]
+WantedBy=multi-user.target
 UNIT
   cat >"$HERE/jwt-key-sync.path" <<UNIT
 # Managed by Terraform (module terraform-vantage-agents).
@@ -213,4 +224,7 @@ UNIT
   install_file "$HERE/jwt-key-sync.path" /etc/systemd/system/vantage-agents-jwt-key-sync.path 0644 root root
   systemctl daemon-reload
   systemctl enable --now vantage-agents-jwt-key-sync.path
+  # Enabled, not started: it is a oneshot the path unit and the boot start, and
+  # the copies are current now, because the installer just made them.
+  systemctl enable vantage-agents-jwt-key-sync.service
 }
