@@ -20,6 +20,9 @@ install -m 0640 <(echo "old.minted.token") /etc/vantage/vref-agent/slurm.token
 systemctl daemon-reload
 systemctl enable --now vref-agent-slurm-token.timer
 
+# A stand-in for the bundle of a cluster whose Slurm TLS has its own authority.
+install -m 0644 <(printf -- '-----BEGIN CERTIFICATE-----\nnot a real certificate\n-----END CERTIFICATE-----\n') /etc/slurm/tls-ca.crt
+
 install -m 0755 "$(dirname "$0")/stub_cdn.py" /usr/local/bin/stub_cdn.py
 cat >/etc/systemd/system/stub-cdn.service <<'UNIT'
 [Unit]

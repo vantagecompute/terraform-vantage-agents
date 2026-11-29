@@ -51,7 +51,9 @@ preflight() {
 
   local file
   for file in "$JWT_KEY_FILE" /usr/bin/scontrol; do
-    [ -e "$file" ] || die "$file is missing. This module installs the Vantage agents on a node that already runs Slurm (for example the Vantage image); it does not install Slurm."
+    # scontrol is not run by this module: with the signing key, it is how the
+    # module recognises a node that runs Slurm.
+    [ -e "$file" ] || die "$file is missing, so this does not look like a node that runs Slurm. This module installs the Vantage agents on one that already does (for example the Vantage image); it does not install Slurm."
   done
 }
 

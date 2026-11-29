@@ -20,3 +20,6 @@ terraform.rc
 
 # Terraform lock files (the module needs no providers)
 .terraform.lock.hcl
+
+# Written by just test
+tests/old-build.log

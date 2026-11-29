@@ -15,6 +15,17 @@ variable "vref_agent_version" {
   default = null
 }
 
+# The defaults are the module's own. The private CA check sets both.
+variable "slurmrestd_url" {
+  type    = string
+  default = "http://127.0.0.1:6820"
+}
+
+variable "slurmrestd_tls_ca_file" {
+  type    = string
+  default = ""
+}
+
 module "agents" {
   source = "../"
 
@@ -33,4 +44,7 @@ module "agents" {
   ldap_bind_password   = "bind-password"
   vref_api_url         = "https://vref.example.test"
   vref_agent_version   = var.vref_agent_version
+
+  slurmrestd_url         = var.slurmrestd_url
+  slurmrestd_tls_ca_file = var.slurmrestd_tls_ca_file
 }
