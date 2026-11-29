@@ -81,8 +81,9 @@ Optional:
 | `reconciler_version` | `release_track` | Reconciler version. Pin it in production. |
 | `vref_agent_version` | `release_track` | vref-agent version. Pin it in production. |
 | `presence_agent_version` | `release_track` | Presence agent version. Pin it in production. |
-| `slurmrestd_url` | `http://127.0.0.1:6820` | The cluster's slurmrestd. |
-| `slurm_user` | `slurm` | The user slurmctld runs as. The reconciler and vref-agent sign their Slurm tokens for it. |
+| `slurmrestd_url` | `http://127.0.0.1:6820` | The cluster's slurmrestd. With vref-agent installed: `https`, or `http` on the node's loopback address. |
+| `slurmrestd_tls_ca_file` | empty | Path on the node of a PEM bundle to verify an `https` slurmrestd with, for a cluster whose Slurm TLS chains to its own authority. |
+| `slurm_user` | `slurm` | The user slurmctld runs as. The reconciler and vref-agent sign their Slurm tokens for it. Not `root`. |
 | `vref_container_engine` | empty | `pyxis` or `apptainer`; leave empty when the cluster runs neither. |
 
 The output `installed_components` lists what the module installed.
@@ -97,7 +98,7 @@ The module records what it installed, one line per binary (name, requested versi
 
 The checksum comes from the same CDN as the binary, so it catches a damaged download, not a compromised CDN.
 
-vref-agent reads Slurm the way the reconciler does: the module gives it its own copy of the Slurm JWT signing key (`/etc/vantage/vref-agent/jwt_hs256.key`, `0640 root:vref-agent`), and it signs its own short-lived tokens for `slurm_user`, so nothing mints or refreshes a token for it. Slurm wants its key readable by its own user alone, so each agent signs with a copy, and a path unit (`vantage-agents-jwt-key-sync.path`) re-copies the key to both agents whenever Slurm's changes: after a key rotation their tokens are accepted again within minutes, with nothing to apply. A node installed by an earlier release of this module has its `vref-agent-slurm-token` timer, script and token file removed; the `vrefagent` user is left in place. The slurmctld wake-up hook is not wired: that means editing `slurm.conf`, which belongs to whoever owns your Slurm configuration.
+vref-agent reads Slurm the way the reconciler does: the module gives it its own copy of the Slurm JWT signing key (`/etc/vantage/vref-agent/jwt_hs256.key`, `0640 root:vref-agent`), and it signs its own short-lived tokens for `slurm_user`, so nothing mints or refreshes a token for it. Slurm wants its key readable by its own user alone, so each agent signs with a copy, and a path unit (`vantage-agents-jwt-key-sync.path`) re-copies the key to both agents whenever Slurm's changes: after a key rotation their tokens are accepted again within minutes, with nothing to apply. It refreshes the copies the module made and never creates one, so an agent that was not set up to sign is never handed the key. A node installed by an earlier release of this module has its `vref-agent-slurm-token` timer, script and token file removed; the `vrefagent` user is left in place. The slurmctld wake-up hook is not wired: that means editing `slurm.conf`, which belongs to whoever owns your Slurm configuration.
 
 ## Things to know
 

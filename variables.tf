@@ -184,13 +184,34 @@ variable "presence_agent_version" {
 }
 
 variable "slurmrestd_url" {
-  description = "The cluster's slurmrestd."
+  description = "The cluster's slurmrestd. With vref-agent installed it must be https, or http on this node's loopback address: vref-agent signs a token for slurm_user on every call and refuses to send it in the clear to another host."
   type        = string
   default     = "http://127.0.0.1:6820"
+
+  validation {
+    condition     = can(regex("^https?://[^/[:space:]]+", var.slurmrestd_url))
+    error_message = "slurmrestd_url must start with http:// or https://."
+  }
+}
+
+variable "slurmrestd_tls_ca_file" {
+  description = "Path on the node of a PEM bundle to verify an https slurmrestd with, on top of the system roots. For a slurmrestd whose certificate chains to the cluster's own authority. Empty when slurmrestd_url is http or its certificate is publicly trusted."
+  type        = string
+  default     = ""
+
+  validation {
+    condition     = var.slurmrestd_tls_ca_file == "" || can(regex("^/[^[:space:]\"]+$", var.slurmrestd_tls_ca_file))
+    error_message = "slurmrestd_tls_ca_file must be an absolute path with no white space or double quote."
+  }
 }
 
 variable "slurm_user" {
-  description = "The user slurmctld runs as. The reconciler and vref-agent sign their Slurm tokens for it."
+  description = "The user slurmctld runs as. The reconciler and vref-agent sign their Slurm tokens for it. Not root: both agents refuse it."
   type        = string
   default     = "slurm"
+
+  validation {
+    condition     = can(regex("^[a-z_][a-z0-9_-]*$", var.slurm_user)) && var.slurm_user != "root"
+    error_message = "slurm_user must be a user name other than root: the agents sign their Slurm tokens for it and refuse root."
+  }
 }

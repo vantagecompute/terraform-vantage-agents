@@ -22,10 +22,18 @@ locals {
   reconciler_helper   = "/opt/vantage/bin/slurm-accounts-reconciler-identity"
   vref_dir            = "/etc/vantage/vref-agent"
   vref_key_copy       = "/etc/vantage/vref-agent/jwt_hs256.key"
-  presence_dir        = "/etc/vantage/cluster-presence-agent"
-  presence_interval   = 60
-  ldap_base_dn        = "dc=vantagecompute,dc=ai"
-  run_as_root         = "if [ \"$(id -u)\" -eq 0 ]; then bash %s; else sudo -n bash %s; fi"
+
+  # A CA bundle verifies nothing over http, and vref-agent refuses the pairing,
+  # so it is only passed on for an https slurmrestd.
+  slurmrestd_is_https    = startswith(var.slurmrestd_url, "https://")
+  slurmrestd_tls_ca_file = local.slurmrestd_is_https ? var.slurmrestd_tls_ca_file : ""
+  # Where vref-agent may send a token it signed: over TLS, or to this node.
+  slurmrestd_is_loopback = can(regex("^http://(localhost|127\\.[0-9]+\\.[0-9]+\\.[0-9]+|\\[::1\\])(:[0-9]+)?(/.*)?$", var.slurmrestd_url))
+
+  presence_dir      = "/etc/vantage/cluster-presence-agent"
+  presence_interval = 60
+  ldap_base_dn      = "dc=vantagecompute,dc=ai"
+  run_as_root       = "if [ \"$(id -u)\" -eq 0 ]; then bash %s; else sudo -n bash %s; fi"
 
   # Values for the systemd env files sit inside double quotes, so a backslash
   # and a double quote must be escaped.
@@ -92,6 +100,7 @@ locals {
     slurmrestd_url       = var.slurmrestd_url
     slurm_user           = var.slurm_user
     key_file             = local.reconciler_key_copy
+    tls_ca_file          = local.slurmrestd_tls_ca_file
   })
 
   vref_env = templatefile("${path.module}/templates/vref-agent.env.tftpl", {
@@ -102,6 +111,7 @@ locals {
     slurmrestd_url   = var.slurmrestd_url
     key_file         = local.vref_key_copy
     slurm_user       = var.slurm_user
+    tls_ca_file      = local.slurmrestd_tls_ca_file
     container_engine = var.vref_container_engine
   })
 
@@ -178,6 +188,16 @@ resource "terraform_data" "vref_agent" {
     precondition {
       condition     = var.vref_api_url != ""
       error_message = "vref_api_url is required when install_vref_agent is true."
+    }
+    # vref-agent refuses both at start, on every timer tick, after an apply that
+    # succeeded. Fail the plan instead.
+    precondition {
+      condition     = local.slurmrestd_is_https || local.slurmrestd_is_loopback
+      error_message = "With vref-agent installed, slurmrestd_url must be https, or http on this node's loopback address (localhost, 127.0.0.1, [::1]): vref-agent signs a token for slurm_user on every call and refuses to send it in the clear to another host. Set slurmrestd_tls_ca_file for a private authority, or install_vref_agent = false."
+    }
+    precondition {
+      condition     = var.slurmrestd_tls_ca_file == "" || local.slurmrestd_is_https
+      error_message = "slurmrestd_tls_ca_file is set, but slurmrestd_url is plain http, where no certificate is checked. Use an https URL, or leave the CA file empty."
     }
   }
 

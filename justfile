@@ -22,3 +22,8 @@ test user host port key:
     cd tests && TF_VAR_host={{host}} TF_VAR_ssh_port={{port}} TF_VAR_ssh_user={{user}} TF_VAR_ssh_private_key="$(cat {{key}})" terraform apply -auto-approve -input=false
     cd tests && TF_VAR_host={{host}} TF_VAR_ssh_port={{port}} TF_VAR_ssh_user={{user}} TF_VAR_ssh_private_key="$(cat {{key}})" terraform plan -detailed-exitcode -input=false
     ssh -p {{port}} -i {{key}} {{user}}@{{host}} 'sudo bash -s' < tests/verify.sh
+    # An upgrade that keeps a vref-agent build which only reads a minted token
+    # must be refused and leave the node as it was.
+    ssh -p {{port}} -i {{key}} {{user}}@{{host}} 'sudo bash -s' < tests/stage_old_build.sh
+    cd tests && ! TF_VAR_vref_agent_version=0.1.4-tokenfile TF_VAR_host={{host}} TF_VAR_ssh_port={{port}} TF_VAR_ssh_user={{user}} TF_VAR_ssh_private_key="$(cat {{key}})" terraform apply -auto-approve -input=false
+    ssh -p {{port}} -i {{key}} {{user}}@{{host}} 'sudo bash -s' < tests/verify_old_build.sh

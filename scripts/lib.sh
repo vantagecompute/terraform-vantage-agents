@@ -151,8 +151,9 @@ install_file() {
 #
 # So a path unit watches Slurm's key and a oneshot service re-copies it. The
 # agents read their copy whenever they sign, so a rotation reaches them within
-# minutes and needs no restart. Idempotent, and installed by every component
-# that holds a copy.
+# minutes and needs no restart. It refreshes the copies the installers made and
+# never creates one. Idempotent, and installed by every component that holds a
+# copy.
 install_key_sync() {
   local script=/usr/local/sbin/vantage-agents-jwt-key-sync
   cat >"$HERE/jwt-key-sync.sh" <<SYNC
@@ -166,7 +167,11 @@ src='$JWT_KEY_FILE'
 sync_copy() {
   dest=\$1
   group=\$2
-  [ -d "\$(dirname "\$dest")" ] || return 0
+  # Refresh a copy, never create one. The installer gives an agent its copy
+  # when it sets the agent up to sign; an agent with a directory and a group
+  # but no copy (one that reads a minted token, or whose upgrade was refused)
+  # was never given the key, and a rotation must not be what hands it over.
+  [ -f "\$dest" ] || return 0
   getent group "\$group" >/dev/null || return 0
   if [ -f "\$dest" ] && cmp -s "\$src" "\$dest" \\
     && [ "\$(stat -c '%a %U %G' "\$dest")" = "640 root \$group" ]; then
