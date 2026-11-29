@@ -24,9 +24,7 @@ test user host port key:
     ssh -p {{port}} -i {{key}} {{user}}@{{host}} 'sudo bash -s' < tests/verify.sh
     # A key rotated while nothing is watching is picked up at the next boot.
     ssh -p {{port}} -i {{key}} {{user}}@{{host}} 'sudo bash -s' < tests/miss_rotation.sh
-    ssh -p {{port}} -i {{key}} {{user}}@{{host}} 'sudo systemctl reboot' || true
-    sleep 20
-    for i in $(seq 1 30); do ssh -p {{port}} -i {{key}} -o ConnectTimeout=5 {{user}}@{{host}} true 2>/dev/null && break; sleep 5; done
+    tests/reboot_vm.sh {{user}} {{host}} {{port}} {{key}}
     ssh -p {{port}} -i {{key}} {{user}}@{{host}} 'sudo bash -s' < tests/verify_boot_sync.sh
     # An https slurmrestd with a private authority: both agents are told where
     # the bundle is, and each can read it as its service user.
