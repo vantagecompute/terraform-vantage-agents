@@ -14,9 +14,13 @@ mv "$rotated" /etc/slurm/jwt_hs256.key
 sleep 3
 
 # The premise of the test: with the watcher stopped, the copies are now stale.
+# cmp exits 1 only when both files exist and differ; 2 is a missing or
+# unreadable file, which would say nothing about a stale copy.
 for copy in /etc/vantage/slurm-accounts-reconciler/jwt_hs256.key /etc/vantage/vref-agent/jwt_hs256.key; do
-  if cmp -s /etc/slurm/jwt_hs256.key "$copy"; then
-    echo "$copy followed the key with the watcher stopped; the test proves nothing" >&2
+  rc=0
+  cmp -s /etc/slurm/jwt_hs256.key "$copy" || rc=$?
+  if [ "$rc" -ne 1 ]; then
+    echo "$copy is not a stale copy of the key (cmp exit $rc); the test proves nothing" >&2
     exit 1
   fi
 done
