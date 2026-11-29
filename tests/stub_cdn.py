@@ -29,7 +29,12 @@ name={name}
 case "${{1:-}}" in
 --help)
   echo "Usage: $name [run]"
-  echo "  VREF_AGENT_SLURM_TOKEN_KEY_FILE, VREF_AGENT_SLURM_USER"
+  # A version with "tokenfile" in its name stands in for a build that only
+  # reads a minted token, to test that the module refuses it untouched.
+  case "{build}" in
+    *tokenfile*) echo "  VREF_AGENT_SLURM_TOKEN_FILE" ;;
+    *) echo "  VREF_AGENT_SLURM_TOKEN_KEY_FILE, VREF_AGENT_SLURM_USER" ;;
+  esac
   ;;
 systemd-setup)
   if [ "${{2:-}}" = "--help" ]; then echo "Usage: sudo $name systemd-setup [--now]"; exit 0; fi

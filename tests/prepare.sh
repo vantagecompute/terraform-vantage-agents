@@ -15,6 +15,8 @@ install -m 0755 <(printf '#!/bin/sh\nexit 0\n') /usr/bin/scontrol
 install -m 0750 <(printf '#!/bin/sh\nexit 0\n') /usr/local/sbin/vref-agent-slurm-token
 printf '[Service]\nType=oneshot\nExecStart=/usr/local/sbin/vref-agent-slurm-token\n' >/etc/systemd/system/vref-agent-slurm-token.service
 printf '[Timer]\nOnCalendar=daily\n[Install]\nWantedBy=timers.target\n' >/etc/systemd/system/vref-agent-slurm-token.timer
+install -d -m 0750 /etc/vantage/vref-agent
+install -m 0640 <(echo "old.minted.token") /etc/vantage/vref-agent/slurm.token
 systemctl daemon-reload
 systemctl enable --now vref-agent-slurm-token.timer
 

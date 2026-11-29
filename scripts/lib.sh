@@ -140,3 +140,70 @@ install_file() {
   install -D -m "$mode" -o "$owner" -g "$group" "$src" "$dest"
   CHANGED=1
 }
+
+# Keep the agents' copies of the Slurm token signing key in step with Slurm's.
+#
+# slurmctld wants its key readable by SlurmUser alone, so each agent that signs
+# its own tokens gets a copy its own group can read. A copy made once goes stale
+# the day the site rotates the key: Slurm then rejects every token the agent
+# signs, and nothing here would notice, because Terraform reruns a component
+# only when its inputs change and the key on the node is not one of them.
+#
+# So a path unit watches Slurm's key and a oneshot service re-copies it. The
+# agents read their copy whenever they sign, so a rotation reaches them within
+# minutes and needs no restart. Idempotent, and installed by every component
+# that holds a copy.
+install_key_sync() {
+  local script=/usr/local/sbin/vantage-agents-jwt-key-sync
+  cat >"$HERE/jwt-key-sync.sh" <<SYNC
+#!/bin/sh
+# Managed by Terraform (module terraform-vantage-agents).
+# Copy Slurm's token signing key to each agent that signs its own tokens. A
+# copy is replaced in one step, so an agent never reads a half-written key.
+set -eu
+src='$JWT_KEY_FILE'
+[ -s "\$src" ] || { echo "\$src is missing or empty" >&2; exit 1; }
+sync_copy() {
+  dest=\$1
+  group=\$2
+  [ -d "\$(dirname "\$dest")" ] || return 0
+  getent group "\$group" >/dev/null || return 0
+  if [ -f "\$dest" ] && cmp -s "\$src" "\$dest" \\
+    && [ "\$(stat -c '%a %U %G' "\$dest")" = "640 root \$group" ]; then
+    return 0
+  fi
+  tmp=\$(mktemp "\$dest.XXXXXX")
+  install -m 0640 -o root -g "\$group" "\$src" "\$tmp"
+  mv "\$tmp" "\$dest"
+  echo "updated \$dest"
+}
+sync_copy '$RECONCILER_KEY_COPY' slurm-accounts-reconciler
+sync_copy '$VREF_KEY_COPY' vref-agent
+SYNC
+  cat >"$HERE/jwt-key-sync.service" <<UNIT
+# Managed by Terraform (module terraform-vantage-agents).
+[Unit]
+Description=Copy the Slurm token signing key to the Vantage agents that sign with it
+
+[Service]
+Type=oneshot
+ExecStart=$script
+UNIT
+  cat >"$HERE/jwt-key-sync.path" <<UNIT
+# Managed by Terraform (module terraform-vantage-agents).
+[Unit]
+Description=Watch the Slurm token signing key for the Vantage agents
+
+[Path]
+PathChanged=$JWT_KEY_FILE
+Unit=vantage-agents-jwt-key-sync.service
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+  install_file "$HERE/jwt-key-sync.sh" "$script" 0750 root root
+  install_file "$HERE/jwt-key-sync.service" /etc/systemd/system/vantage-agents-jwt-key-sync.service 0644 root root
+  install_file "$HERE/jwt-key-sync.path" /etc/systemd/system/vantage-agents-jwt-key-sync.path 0644 root root
+  systemctl daemon-reload
+  systemctl enable --now vantage-agents-jwt-key-sync.path
+}

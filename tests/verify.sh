@@ -47,6 +47,30 @@ for unit in slurm-accounts-reconciler.service vref-agent.timer vref-agent.path c
   check "$unit is enabled" systemctl is-enabled "$unit"
 done
 check "the reconciler is running" systemctl is-active slurm-accounts-reconciler.service
+check "the key sync path unit is enabled" systemctl is-enabled vantage-agents-jwt-key-sync.path
+check "the key sync path unit is watching" systemctl is-active vantage-agents-jwt-key-sync.path
+
+# Rotate Slurm's key the way a site does, by replacing the file, and expect both
+# agents' copies to follow without anything being applied again.
+rotated=$(mktemp /etc/slurm/.jwt_hs256.key.XXXXXX)
+head -c 32 /dev/urandom >"$rotated"
+chown slurm:slurm "$rotated"
+chmod 0600 "$rotated"
+mv "$rotated" /etc/slurm/jwt_hs256.key
+synced=1
+for _ in 1 2 3 4 5 6 7 8 9 10; do
+  if cmp -s /etc/slurm/jwt_hs256.key /etc/vantage/vref-agent/jwt_hs256.key \
+    && cmp -s /etc/slurm/jwt_hs256.key /etc/vantage/slurm-accounts-reconciler/jwt_hs256.key; then
+    synced=0
+    break
+  fi
+  sleep 1
+done
+check "a rotated Slurm key reaches both agents' copies" test "$synced" -eq 0
+check "the rotated vref-agent key copy is still 0640 root" mode_owner /etc/vantage/vref-agent/jwt_hs256.key 640 root
+check "the rotated vref-agent key copy still belongs to vref-agent" group_is /etc/vantage/vref-agent/jwt_hs256.key vref-agent
+check "the rotated reconciler key copy still belongs to its group" group_is /etc/vantage/slurm-accounts-reconciler/jwt_hs256.key slurm-accounts-reconciler
+
 check "no staging directory is left behind" bash -c '! ls -d /tmp/vantage-agents-* 2>/dev/null | grep -q .'
 
 exit "$fail"

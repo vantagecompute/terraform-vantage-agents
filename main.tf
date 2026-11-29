@@ -55,17 +55,19 @@ locals {
         STAGING_DIR   = local.staging_dir
         SLURM_USER    = var.slurm_user
         JWT_KEY_FILE  = local.jwt_key_file
+        # Both, for every component: the key sync unit keeps each copy that
+        # exists in step with Slurm's key, whichever component installed it.
+        RECONCILER_KEY_COPY = local.reconciler_key_copy
+        VREF_KEY_COPY       = local.vref_key_copy
       }
       reconciler = {
         RECONCILER_VERSION         = coalesce(var.reconciler_version, var.release_track)
         RECONCILER_DIR             = local.reconciler_dir
-        RECONCILER_KEY_COPY        = local.reconciler_key_copy
         RECONCILER_IDENTITY_HELPER = local.reconciler_helper
       }
       vref = {
         VREF_AGENT_VERSION = coalesce(var.vref_agent_version, var.release_track)
         VREF_DIR           = local.vref_dir
-        VREF_KEY_COPY      = local.vref_key_copy
       }
       presence = {
         PRESENCE_AGENT_VERSION = coalesce(var.presence_agent_version, var.release_track)
