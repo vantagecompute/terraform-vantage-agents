@@ -186,6 +186,7 @@ variable "presence_agent_version" {
 variable "slurmrestd_url" {
   description = "The cluster's slurmrestd. With vref-agent installed it must be https, or http on this node's loopback address: vref-agent signs a token for slurm_user on every call and refuses to send it in the clear to another host."
   type        = string
+  nullable    = false
   default     = "http://127.0.0.1:6820"
 
   validation {
@@ -197,6 +198,7 @@ variable "slurmrestd_url" {
 variable "slurmrestd_tls_ca_file" {
   description = "Path on the node of a PEM bundle to verify an https slurmrestd with, on top of the system roots. For a slurmrestd whose certificate chains to the cluster's own authority. Empty when slurmrestd_url is http or its certificate is publicly trusted."
   type        = string
+  nullable    = false
   default     = ""
 
   validation {

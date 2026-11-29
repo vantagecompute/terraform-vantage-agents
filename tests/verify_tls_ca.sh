@@ -21,7 +21,7 @@ check "vref-agent's service user can read the bundle" runuser -u vref-agent -- t
 check "the reconciler's service user can read the bundle" runuser -u slurm-accounts-reconciler -- test -r "$ca"
 for f in /etc/vantage/slurm-accounts-reconciler/env /etc/vantage/vref-agent/env; do
   check "every line of $f is still a comment or KEY=\"value\"" \
-    bash -c "! grep -qvE '^(#.*|[A-Z][A-Z0-9_]*=\".*\")\$' $f"
+    bash -c "! grep -qvE '^(#.*|[A-Z][A-Z0-9_]*=\"([^\"\\\\]|\\\\.)*\")\$' $f"
 done
 
 exit "$fail"

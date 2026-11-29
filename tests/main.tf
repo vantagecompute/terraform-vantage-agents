@@ -15,15 +15,16 @@ variable "vref_agent_version" {
   default = null
 }
 
-# The defaults are the module's own. The private CA check sets both.
+# Unset leaves the module's own defaults in force, which is what the baseline
+# apply exercises. The private CA check sets both.
 variable "slurmrestd_url" {
   type    = string
-  default = "http://127.0.0.1:6820"
+  default = null
 }
 
 variable "slurmrestd_tls_ca_file" {
   type    = string
-  default = ""
+  default = null
 }
 
 module "agents" {

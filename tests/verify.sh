@@ -30,9 +30,11 @@ done
 check "the secret is escaped for systemd" \
   grep -qxF 'VREF_AGENT_CLIENT_SECRET="a \"quoted\" \\ it'"'"'s secret"' /etc/vantage/vref-agent/env
 
+# One assignment a line: a value is quoted text in which every quote and
+# backslash is escaped, so two settings joined on a line do not pass as one.
 for f in /etc/vantage/slurm-accounts-reconciler/env /etc/vantage/vref-agent/env /etc/vantage/cluster-presence-agent/env; do
   check "every line of $f is a comment or KEY=\"value\"" \
-    bash -c "! grep -qvE '^(#.*|[A-Z][A-Z0-9_]*=\".*\")\$' $f"
+    bash -c "! grep -qvE '^(#.*|[A-Z][A-Z0-9_]*=\"([^\"\\\\]|\\\\.)*\")\$' $f"
 done
 check "first setting of the reconciler env is on its own line" bash -c "sed -n 2p /etc/vantage/slurm-accounts-reconciler/env | grep -q '^SLURM_ACCOUNTS_RECONCILER_LDAP_URI='"
 check "first setting of the vref-agent env is on its own line" bash -c "sed -n 2p /etc/vantage/vref-agent/env | grep -q '^VREF_AGENT_API_URL='"
