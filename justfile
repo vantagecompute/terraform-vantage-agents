@@ -22,6 +22,12 @@ test user host port key:
     cd tests && TF_VAR_host={{host}} TF_VAR_ssh_port={{port}} TF_VAR_ssh_user={{user}} TF_VAR_ssh_private_key="$(cat {{key}})" terraform apply -auto-approve -input=false
     cd tests && TF_VAR_host={{host}} TF_VAR_ssh_port={{port}} TF_VAR_ssh_user={{user}} TF_VAR_ssh_private_key="$(cat {{key}})" terraform plan -detailed-exitcode -input=false
     ssh -p {{port}} -i {{key}} {{user}}@{{host}} 'sudo bash -s' < tests/verify.sh
+    # A key rotated while nothing is watching is picked up at the next boot.
+    ssh -p {{port}} -i {{key}} {{user}}@{{host}} 'sudo bash -s' < tests/miss_rotation.sh
+    ssh -p {{port}} -i {{key}} {{user}}@{{host}} 'sudo systemctl reboot' || true
+    sleep 20
+    for i in $(seq 1 30); do ssh -p {{port}} -i {{key}} -o ConnectTimeout=5 {{user}}@{{host}} true 2>/dev/null && break; sleep 5; done
+    ssh -p {{port}} -i {{key}} {{user}}@{{host}} 'sudo bash -s' < tests/verify_boot_sync.sh
     # An https slurmrestd with a private authority: both agents are told where
     # the bundle is, and each can read it as its service user.
     cd tests && TF_VAR_slurmrestd_url=https://127.0.0.1:6820 TF_VAR_slurmrestd_tls_ca_file=/etc/slurm/tls-ca.crt TF_VAR_host={{host}} TF_VAR_ssh_port={{port}} TF_VAR_ssh_user={{user}} TF_VAR_ssh_private_key="$(cat {{key}})" terraform apply -auto-approve -input=false
