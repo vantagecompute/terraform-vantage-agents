@@ -12,22 +12,20 @@ locals {
   api_base_url = trim(var.api_base_url, "/")
 
   # Fixed by the Vantage image and the binaries, not part of the interface.
-  arch                   = "linux-amd64"
-  token_path             = "/protocol/openid-connect/token"
-  lock_file              = "/etc/vantage/artifacts.lock"
-  staging_dir            = "/var/cache/vantage-agents"
-  jwt_key_file           = "/etc/slurm/jwt_hs256.key"
-  reconciler_dir         = "/etc/vantage/slurm-accounts-reconciler"
-  reconciler_key_copy    = "/etc/vantage/slurm-accounts-reconciler/jwt_hs256.key"
-  reconciler_helper      = "/opt/vantage/bin/slurm-accounts-reconciler-identity"
-  vref_dir               = "/etc/vantage/vref-agent"
-  vref_token_file        = "/etc/vantage/vref-agent/slurm.token"
-  vref_slurm_identity    = "vrefagent"
-  vref_token_script_path = "/usr/local/sbin/vref-agent-slurm-token"
-  presence_dir           = "/etc/vantage/cluster-presence-agent"
-  presence_interval      = 60
-  ldap_base_dn           = "dc=vantagecompute,dc=ai"
-  run_as_root            = "if [ \"$(id -u)\" -eq 0 ]; then bash %s; else sudo -n bash %s; fi"
+  arch                = "linux-amd64"
+  token_path          = "/protocol/openid-connect/token"
+  lock_file           = "/etc/vantage/artifacts.lock"
+  staging_dir         = "/var/cache/vantage-agents"
+  jwt_key_file        = "/etc/slurm/jwt_hs256.key"
+  reconciler_dir      = "/etc/vantage/slurm-accounts-reconciler"
+  reconciler_key_copy = "/etc/vantage/slurm-accounts-reconciler/jwt_hs256.key"
+  reconciler_helper   = "/opt/vantage/bin/slurm-accounts-reconciler-identity"
+  vref_dir            = "/etc/vantage/vref-agent"
+  vref_key_copy       = "/etc/vantage/vref-agent/jwt_hs256.key"
+  presence_dir        = "/etc/vantage/cluster-presence-agent"
+  presence_interval   = 60
+  ldap_base_dn        = "dc=vantagecompute,dc=ai"
+  run_as_root         = "if [ \"$(id -u)\" -eq 0 ]; then bash %s; else sudo -n bash %s; fi"
 
   # Values for the systemd env files sit inside double quotes, so a backslash
   # and a double quote must be escaped.
@@ -65,11 +63,9 @@ locals {
         RECONCILER_IDENTITY_HELPER = local.reconciler_helper
       }
       vref = {
-        VREF_AGENT_VERSION  = coalesce(var.vref_agent_version, var.release_track)
-        VREF_DIR            = local.vref_dir
-        VREF_TOKEN_FILE     = local.vref_token_file
-        VREF_TOKEN_SCRIPT   = local.vref_token_script_path
-        VREF_SLURM_IDENTITY = local.vref_slurm_identity
+        VREF_AGENT_VERSION = coalesce(var.vref_agent_version, var.release_track)
+        VREF_DIR           = local.vref_dir
+        VREF_KEY_COPY      = local.vref_key_copy
       }
       presence = {
         PRESENCE_AGENT_VERSION = coalesce(var.presence_agent_version, var.release_track)
@@ -102,20 +98,9 @@ locals {
     client_id        = local.env.client_id
     client_secret    = local.env.client_secret
     slurmrestd_url   = var.slurmrestd_url
-    token_file       = local.vref_token_file
+    key_file         = local.vref_key_copy
+    slurm_user       = var.slurm_user
     container_engine = var.vref_container_engine
-  })
-  vref_token_script_body = templatefile("${path.module}/templates/vref-agent-slurm-token.sh.tftpl", {
-    identity   = local.vref_slurm_identity
-    vref_dir   = local.vref_dir
-    lifespan   = var.slurm_token_lifespan
-    token_file = local.vref_token_file
-  })
-  vref_token_service = templatefile("${path.module}/templates/vref-agent-slurm-token.service.tftpl", {
-    script = local.vref_token_script_path
-  })
-  vref_token_timer = templatefile("${path.module}/templates/vref-agent-slurm-token.timer.tftpl", {
-    refresh = var.slurm_token_refresh
   })
 
   presence_env = templatefile("${path.module}/templates/cluster-presence-agent.env.tftpl", {
@@ -183,9 +168,6 @@ resource "terraform_data" "vref_agent" {
   triggers_replace = [sha256(join("\n", [
     local.install_env.vref,
     local.vref_env,
-    local.vref_token_script_body,
-    local.vref_token_service,
-    local.vref_token_timer,
     file("${path.module}/scripts/lib.sh"),
     file("${path.module}/scripts/vref_agent.sh"),
   ]))]
@@ -224,18 +206,6 @@ resource "terraform_data" "vref_agent" {
   provisioner "file" {
     content     = local.vref_env
     destination = "${local.stage.vref}/vref-agent.env"
-  }
-  provisioner "file" {
-    content     = local.vref_token_script_body
-    destination = "${local.stage.vref}/vref-agent-slurm-token.sh"
-  }
-  provisioner "file" {
-    content     = local.vref_token_service
-    destination = "${local.stage.vref}/vref-agent-slurm-token.service"
-  }
-  provisioner "file" {
-    content     = local.vref_token_timer
-    destination = "${local.stage.vref}/vref-agent-slurm-token.timer"
   }
   provisioner "remote-exec" {
     inline = [format(local.run_as_root, "${local.stage.vref}/vref_agent.sh", "${local.stage.vref}/vref_agent.sh")]

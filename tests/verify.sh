@@ -10,12 +10,21 @@ check() { # check "description" command...
 }
 # shellcheck disable=SC2317,SC2329  # called through check(); the code differs by shellcheck version
 mode_owner() { [ "$(stat -c '%a %U' "$1")" = "$2 $3" ]; }
+# shellcheck disable=SC2317,SC2329  # called through check()
+group_is() { [ "$(stat -c '%G' "$1")" = "$2" ]; }
 
 check "reconciler env is 0600 root" mode_owner /etc/vantage/slurm-accounts-reconciler/env 600 root
 check "vref-agent env is 0600 root" mode_owner /etc/vantage/vref-agent/env 600 root
 check "presence agent env is 0600 root" mode_owner /etc/vantage/cluster-presence-agent/env 600 root
 check "reconciler key copy is 0640 root" mode_owner /etc/vantage/slurm-accounts-reconciler/jwt_hs256.key 640 root
-check "vref-agent slurm token is 0640 root" mode_owner /etc/vantage/vref-agent/slurm.token 640 root
+check "vref-agent key copy is 0640 root" mode_owner /etc/vantage/vref-agent/jwt_hs256.key 640 root
+check "vref-agent key copy belongs to the vref-agent group" group_is /etc/vantage/vref-agent/jwt_hs256.key vref-agent
+check "vref-agent signs with its key copy" grep -qxF 'VREF_AGENT_SLURM_TOKEN_KEY_FILE="/etc/vantage/vref-agent/jwt_hs256.key"' /etc/vantage/vref-agent/env
+check "vref-agent signs for the Slurm user" grep -qxF 'VREF_AGENT_SLURM_USER="slurm"' /etc/vantage/vref-agent/env
+check "vref-agent is handed no token file" bash -c '! grep -q VREF_AGENT_SLURM_TOKEN_FILE /etc/vantage/vref-agent/env'
+for retired in /etc/systemd/system/vref-agent-slurm-token.timer /etc/systemd/system/vref-agent-slurm-token.service /usr/local/sbin/vref-agent-slurm-token /etc/vantage/vref-agent/slurm.token; do
+  check "the retired $retired is gone" test ! -e "$retired"
+done
 
 # The test secret is: a "quoted" \ it's secret
 check "the secret is escaped for systemd" \
@@ -34,7 +43,7 @@ for name in slurm-accounts-reconciler vref-agent cluster-presence-agent; do
   check "$name follows the 0.1 track" grep -Eq "^$name 0[.]1 [0-9a-f]{64}\$" /etc/vantage/artifacts.lock
 done
 
-for unit in slurm-accounts-reconciler.service vref-agent.timer vref-agent.path vref-agent-slurm-token.timer cluster-presence-agent.timer; do
+for unit in slurm-accounts-reconciler.service vref-agent.timer vref-agent.path cluster-presence-agent.timer; do
   check "$unit is enabled" systemctl is-enabled "$unit"
 done
 check "the reconciler is running" systemctl is-active slurm-accounts-reconciler.service

@@ -138,23 +138,6 @@ variable "vref_container_engine" {
   }
 }
 
-variable "slurm_token_lifespan" {
-  description = "Seconds a vref-agent Slurm token lives."
-  type        = number
-  default     = 604800
-}
-
-variable "slurm_token_refresh" {
-  description = "A systemd OnCalendar value for re-minting the vref-agent Slurm token, such as daily."
-  type        = string
-  default     = "daily"
-
-  validation {
-    condition     = length(var.slurm_token_refresh) > 0 && !can(regex("[\\r\\n]", var.slurm_token_refresh))
-    error_message = "slurm_token_refresh must be set and must not contain a line break."
-  }
-}
-
 # ---- Presence agent ----------------------------------------------------------
 
 variable "install_presence_agent" {
@@ -207,7 +190,7 @@ variable "slurmrestd_url" {
 }
 
 variable "slurm_user" {
-  description = "The user slurmctld runs as."
+  description = "The user slurmctld runs as. The reconciler and vref-agent sign their Slurm tokens for it."
   type        = string
   default     = "slurm"
 }

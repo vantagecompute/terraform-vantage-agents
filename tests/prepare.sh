@@ -8,7 +8,15 @@ set -euo pipefail
 id -u slurm >/dev/null 2>&1 || useradd --system --no-create-home --shell /usr/sbin/nologin slurm
 install -d -m 0755 /etc/slurm
 install -m 0600 -o slurm -g slurm <(echo "not a real key") /etc/slurm/jwt_hs256.key
-install -m 0755 <(printf '#!/bin/sh\necho "SLURM_JWT=fake.token.value"\n') /usr/bin/scontrol
+install -m 0755 <(printf '#!/bin/sh\nexit 0\n') /usr/bin/scontrol
+
+# What a release that minted a token for vref-agent left behind. The module has
+# to remove all of it.
+install -m 0750 <(printf '#!/bin/sh\nexit 0\n') /usr/local/sbin/vref-agent-slurm-token
+printf '[Service]\nType=oneshot\nExecStart=/usr/local/sbin/vref-agent-slurm-token\n' >/etc/systemd/system/vref-agent-slurm-token.service
+printf '[Timer]\nOnCalendar=daily\n[Install]\nWantedBy=timers.target\n' >/etc/systemd/system/vref-agent-slurm-token.timer
+systemctl daemon-reload
+systemctl enable --now vref-agent-slurm-token.timer
 
 install -m 0755 "$(dirname "$0")/stub_cdn.py" /usr/local/bin/stub_cdn.py
 cat >/etc/systemd/system/stub-cdn.service <<'UNIT'
