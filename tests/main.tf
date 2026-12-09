@@ -35,7 +35,7 @@ module "agents" {
   ssh_user        = var.ssh_user
   ssh_private_key = var.ssh_private_key
 
-  client_id            = "test-cluster"
+  client_id            = "test-cluster-f007be17-2786-4577-aa91-c3836447feea"
   client_secret        = "a \"quoted\" \\ it's secret"
   oidc_base_url        = "http://127.0.0.1:8099"
   artifacts_url        = "http://127.0.0.1:8099"
@@ -48,4 +48,21 @@ module "agents" {
 
   slurmrestd_url         = var.slurmrestd_url
   slurmrestd_tls_ca_file = var.slurmrestd_tls_ca_file
+
+  # The optional components. SSSD points at an LDAP server that does not
+  # exist: sssd starts offline, which is enough to check the module's work.
+  install_tunnel = true
+  vantage_url    = "https://app.example.test"
+  proxy_endpoints = {
+    grafana = {
+      prefix          = "/grafana"
+      target          = "127.0.0.1:3000"
+      token_header    = "X-JWT-Assertion"
+      omit_cluster    = true
+      browser_session = true
+      application     = true
+      login_param     = "auth_token"
+    }
+  }
+  install_sssd = true
 }

@@ -32,8 +32,10 @@ sha256_of() {
   sha256sum "$1" | cut -d' ' -f1
 }
 
-# Fail early, with a clear message, when the node is not what this module needs.
-preflight() {
+# Fail early, with a clear message, when the node is not what this module
+# needs. preflight_base checks what every component needs; preflight adds what
+# the agents that talk to Slurm need.
+preflight_base() {
   [ "$(id -u)" -eq 0 ] || die "the install script must run as root."
 
   # shellcheck disable=SC1091
@@ -46,15 +48,20 @@ preflight() {
   for tool in curl python3 systemctl; do
     command -v "$tool" >/dev/null || die "$tool is required on the node and was not found."
   done
+}
+
+preflight() {
+  preflight_base
 
   getent passwd "$SLURM_USER" >/dev/null || die "the Slurm user $SLURM_USER does not exist."
 
-  local file
-  for file in "$JWT_KEY_FILE" /usr/bin/scontrol; do
-    # scontrol is not run by this module: with the signing key, it is how the
-    # module recognises a node that runs Slurm.
-    [ -e "$file" ] || die "$file is missing, so this does not look like a node that runs Slurm. This module installs the Vantage agents on one that already does (for example the Vantage image); it does not install Slurm."
-  done
+  # scontrol is not run by this module: with the signing key, it is how the
+  # module recognises a node that runs Slurm. Slurm builds put it in /usr/bin,
+  # /usr/local/bin (the Juju charms) or /opt/slurm/bin (slurm-factory).
+  local not_slurm="so this does not look like a node that runs Slurm. This module installs the Vantage agents on one that already does (for example the Vantage image); it does not install Slurm."
+  [ -e "$JWT_KEY_FILE" ] || die "$JWT_KEY_FILE is missing, $not_slurm"
+  command -v scontrol >/dev/null || [ -x /usr/bin/scontrol ] || [ -x /usr/local/bin/scontrol ] || [ -x /opt/slurm/bin/scontrol ] \
+    || die "scontrol is not installed, $not_slurm"
 }
 
 # Trade the cluster's client credentials for a token the artifact CDN accepts.
@@ -81,19 +88,31 @@ PY
   (umask 077 && printf 'Authorization: Bearer %s\n' "$token" >"$AUTH_HEADER_FILE")
 }
 
-# Download one binary and verify it. Takes the binary name and a version or
-# "latest". Sets:
+# Download one binary and verify it. Takes the binary name, a version or
+# "latest", and the module variable that sets that version (for the error
+# message). Sets:
 #   STAGED         where the verified binary is
 #   SHA            its sha256, as the CDN states it
 #   NEEDS_INSTALL  1 when /usr/bin holds another build
 # The checksum comes from the same CDN, with the same token, so it catches a
 # damaged download, not a compromised CDN.
 fetch_binary() {
-  local name=$1 version=$2
+  local name=$1 version=$2 variable=${3:-}
   local url="${ARTIFACTS_URL%/}/binaries/$name/$ARCH/$version/$name"
+  local sum="$HERE/$name.sha256" code
 
-  SHA=$(curl -fsS --max-time 60 -H "@$AUTH_HEADER_FILE" "$url.sha256" | awk '{print $1; exit}') \
-    || die "could not fetch the checksum of $name $version from $ARTIFACTS_URL."
+  code=$(curl -sS --max-time 60 -H "@$AUTH_HEADER_FILE" -o "$sum" -w '%{http_code}' "$url.sha256") \
+    || die "could not reach $ARTIFACTS_URL to fetch the checksum of $name $version."
+  case $code in
+    200) ;;
+    # The CDN answers 403, not 404, for an object it does not have, so both
+    # mean this name and version were never published.
+    403 | 404) die "the artifact CDN has no $name release $version (HTTP $code). ${variable:+Set $variable to a published release, for example \"latest\" or an exact version, and apply again.}" ;;
+    401) die "the artifact CDN refused the cluster's token for $name (HTTP 401). Check client_id and client_secret." ;;
+    *) die "could not fetch the checksum of $name $version from $ARTIFACTS_URL (HTTP $code)." ;;
+  esac
+  SHA=$(awk '{print $1; exit}' "$sum")
+  SHA=${SHA#\*}
   [[ $SHA =~ ^[0-9a-f]{64}$ ]] || die "the checksum of $name $version is not a sha256."
 
   install -d -m 0750 -o root -g root "$STAGING_DIR"
@@ -113,6 +132,91 @@ fetch_binary() {
   if [ -f "/usr/bin/$name" ] && [ "$(sha256_of "/usr/bin/$name")" = "$SHA" ]; then
     NEEDS_INSTALL=0
   fi
+}
+
+# Note, once per binary and before the module first installs it, whether the
+# node already had it from the Vantage image. scripts/uninstall.sh reads this:
+# it removes a binary, its units, user and data only when the module brought
+# them, and otherwise takes back only the module's own settings. An image is
+# recognised by its own unit files under /usr/lib/systemd/system or by
+# /opt/vantage. A binary some other tool left in /usr/bin without either (an
+# earlier release of this module, or v8x on a plain node) counts as the
+# module's, since the module manages it from now on.
+#
+# Takes the binary name and the units its uninstall stops. For an image's
+# binary, the units enabled now are noted, so uninstall enables them again.
+remember_origin() {
+  local name=$1 origin=module unit
+  shift
+  local file="$STATE_DIR/$name.origin"
+  install -d -m 0700 -o root -g root "$STATE_DIR"
+  [ -f "$file" ] && return 0
+  if [ -e "/usr/bin/$name" ]; then
+    for unit in "/usr/lib/systemd/system/$name".*; do
+      [ -e "$unit" ] && origin=image
+    done
+    [ -d /opt/vantage ] && origin=image
+  fi
+  if [ "$origin" = image ]; then
+    for unit in "$@"; do
+      if systemctl is-enabled --quiet "$unit" 2>/dev/null; then
+        touch "$STATE_DIR/$unit.was-enabled"
+      fi
+    done
+  fi
+  echo "$origin" >"$file"
+}
+
+# For an image's binary, keep a copy of the settings files the module is about
+# to overwrite (the image or v8x may have written them), once, so uninstall can
+# put them back. Takes the binary name and the files.
+keep_image_settings() {
+  local name=$1 f
+  shift
+  [ "$(cat "$STATE_DIR/$name.origin")" = image ] || return 0
+  [ -f "$STATE_DIR/$name.settings" ] && return 0
+  for f in "$@"; do
+    if [ -e "$f" ]; then
+      install -d -m 0700 -o root -g root "$STATE_DIR/backup"
+      cp -p --parents "$f" "$STATE_DIR/backup/"
+    fi
+  done
+  printf '%s\n' "$@" >"$STATE_DIR/$name.settings.tmp"
+  mv "$STATE_DIR/$name.settings.tmp" "$STATE_DIR/$name.settings"
+}
+
+# Disable a unit the Vantage image ships that would start a binary on its own,
+# and note it, so scripts/uninstall.sh can enable it again.
+disable_image_unit() {
+  local unit=$1
+  [ -e "/usr/lib/systemd/system/$unit" ] || return 0
+  if systemctl is-enabled --quiet "$unit" 2>/dev/null; then
+    install -d -m 0700 -o root -g root "$STATE_DIR"
+    touch "$STATE_DIR/$unit.was-enabled"
+  fi
+  systemctl disable --now "$unit"
+}
+
+# Start a long-running service, or restart it when something it reads changed.
+# A change is noted on the node (RESTART_MARKER, set by the script) as well as
+# in CHANGED, so a run that fails between the change and the restart still
+# restarts the service on the next run. Then check that the service stays up:
+# one that cannot read its settings restarts in a loop, which systemctl start
+# alone would report as success.
+start_service() {
+  local service=$1
+  systemctl enable "$service"
+  if [ "$CHANGED" = 1 ] || [ -f "${RESTART_MARKER:-/nonexistent}" ]; then
+    systemctl restart "$service"
+  else
+    systemctl start "$service"
+  fi
+  sleep 3
+  if ! systemctl is-active --quiet "$service"; then
+    journalctl -u "$service" -n 20 --no-pager >&2 || true
+    die "$service did not stay running. Its last log lines are above."
+  fi
+  rm -f "${RESTART_MARKER:-/nonexistent}"
 }
 
 # Record what was installed, one line per binary: name, requested version,
@@ -140,7 +244,16 @@ install_file() {
     return 0
   fi
   install -D -m "$mode" -o "$owner" -g "$group" "$src" "$dest"
+  mark_changed
+}
+
+# Note that the service the script manages must restart. See start_service.
+mark_changed() {
   CHANGED=1
+  if [ -n "${RESTART_MARKER:-}" ]; then
+    install -d -m 0700 -o root -g root "$(dirname "$RESTART_MARKER")"
+    touch "$RESTART_MARKER"
+  fi
 }
 
 # Keep the agents' copies of the Slurm token signing key in step with Slurm's.

@@ -11,7 +11,10 @@ Serves:
   POST /realms/vantage/protocol/openid-connect/token  -> {"access_token": "stub-token"}
   GET  /binaries/<name>/linux-amd64/<version>/<name>          the stub binary
   GET  /binaries/<name>/linux-amd64/<version>/<name>.sha256   its checksum
-Every GET needs "Authorization: Bearer stub-token", as the real CDN does.
+  GET  /realms/vantage/protocol/openid-connect/certs  -> the realm keys, from
+       /var/lib/stub-cdn/jwks.json (404 until a test writes it)
+Every binary GET needs "Authorization: Bearer stub-token", as the real CDN
+does. The realm keys, like Keycloak's, need none.
 """
 import hashlib
 import json
@@ -19,6 +22,7 @@ import sys
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 TOKEN = "stub-token"
+JWKS_FILE = "/var/lib/stub-cdn/jwks.json"
 
 # What a stub binary does. systemd-setup imitates the real one closely enough
 # for the module: user, directories, /usr/bin copy and units. Any other argument
@@ -27,6 +31,9 @@ STUB = """#!/bin/sh
 # stub {name}, build {build}
 name={name}
 case "${{1:-}}" in
+--version)
+  echo "$name 0.1.10"
+  ;;
 --help)
   echo "Usage: $name [run]"
   # A version with "tokenfile" in its name stands in for a build that only
@@ -40,6 +47,7 @@ systemd-setup)
   if [ "${{2:-}}" = "--help" ]; then echo "Usage: sudo $name systemd-setup [--now]"; exit 0; fi
   id -u "$name" >/dev/null 2>&1 || useradd --system --user-group --no-create-home --shell /usr/sbin/nologin "$name"
   install -d -m 0750 -o "$name" -g "$name" "/var/lib/$name"
+  install -d -m 0750 -o "$name" -g "$name" "/var/log/$name"
   install -d -m 0755 /etc/vantage
   case "$name" in
     slurm-accounts-reconciler) install -d -m 0750 -o root -g "$name" "/etc/vantage/$name" ;;
@@ -141,6 +149,12 @@ class Handler(BaseHTTPRequestHandler):
             self._send(404, b"")
 
     def do_GET(self):
+        if self.path == "/realms/vantage/protocol/openid-connect/certs":
+            try:
+                with open(JWKS_FILE, "rb") as f:
+                    return self._send(200, f.read(), "application/json")
+            except FileNotFoundError:
+                return self._send(404, b"")
         if self.headers.get("Authorization") != f"Bearer {TOKEN}":
             return self._send(401, b"")
         parts = self.path.strip("/").split("/")
