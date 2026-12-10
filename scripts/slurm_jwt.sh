@@ -14,27 +14,6 @@ REFRESH=vantage-slurm-jwks-refresh
 
 preflight_base
 
-# Where a daemon reads slurm.conf: SLURM_CONF in its unit or its environment
-# files, else the usual places.
-slurm_conf_of() {
-  local unit=$1 conf="" file
-  conf=$(systemctl show -p Environment --value "$unit" | tr ' ' '\n' | sed -n 's/^SLURM_CONF=//p' | tail -n1)
-  if [ -z "$conf" ]; then
-    # Listed one per line as "/etc/default/slurmctld (ignore_errors=yes)".
-    for file in $(systemctl show -p EnvironmentFiles --value "$unit" | grep -oE '(^| )/[^ ]+' | tr -d ' '); do
-      [ -r "$file" ] || continue
-      conf=$(sed -n 's/^[[:space:]]*\(export[[:space:]]\+\)\?SLURM_CONF=["'\'']\?\([^"'\'' ]*\).*/\2/p' "$file" | tail -n1)
-      [ -n "$conf" ] && break
-    done
-  fi
-  if [ -z "$conf" ]; then
-    for file in /etc/slurm/slurm.conf /etc/slurm-llnl/slurm.conf /usr/local/etc/slurm.conf /opt/slurm/etc/slurm.conf; do
-      [ -f "$file" ] && { conf=$file; break; }
-    done
-  fi
-  echo "${conf:-/etc/slurm/slurm.conf}"
-}
-
 targets=()
 for unit in slurmctld slurmdbd; do
   systemctl cat "$unit.service" >/dev/null 2>&1 || continue

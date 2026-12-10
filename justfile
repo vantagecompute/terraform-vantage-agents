@@ -10,6 +10,7 @@ lint:
     terraform validate
     shellcheck scripts/*.sh tests/*.sh
     python3 -I tests/test_slurm_jwt.py
+    python3 -I tests/test_slurm_settings.py
 
 # Apply the module twice against a throwaway Ubuntu 26.04 VM and check that the
 # second apply changes nothing, then destroy it and check the node is clean.
@@ -72,3 +73,10 @@ prove-slurm-jwt user host port key:
     ssh -p {{port}} -i {{key}} {{user}}@{{host}} 'sudo bash prove_slurm_jwt.sh keys realm-k1 realm-k2 && sudo systemctl start vantage-slurm-jwks-refresh.service && sudo bash prove_slurm_jwt.sh accept realm-k2'
     cd tests/slurm_jwt && TF_VAR_host={{host}} TF_VAR_ssh_port={{port}} TF_VAR_ssh_user={{user}} TF_VAR_ssh_private_key="$(cat {{key}})" terraform destroy -auto-approve -input=false
     ssh -p {{port}} -i {{key}} {{user}}@{{host}} 'sudo bash prove_slurm_jwt.sh reject realm-k2 && sudo bash prove_slurm_jwt.sh restored'
+
+# The cluster pieces (monitoring, job logs, profiling, shared storage) on two
+# throwaway Ubuntu 26.04 VMs: a Slurm machine (Ubuntu's Slurm) and a monitoring
+# machine, applied, checked, turned partly off, planned again and destroyed.
+# Usage: just prove-observability <user> <node> <monitor> <port> <private-key-file>
+prove-observability user node monitor port key:
+    tests/prove_observability.sh {{user}} {{node}} {{monitor}} {{port}} {{key}}

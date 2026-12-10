@@ -309,6 +309,159 @@ variable "slurm_jwt_hosts" {
   }
 }
 
+# ---- The cluster's other machines ---------------------------------------------------
+
+variable "cluster_hosts" {
+  description = <<-EOT
+    The cluster's machines by role, reached with the same ssh_user, ssh_port and
+    ssh_private_key as host. Give each machine by an address the others reach it
+    at (Prometheus scrapes it, and the NFS server exports to it). host may be one
+    of them. Used by install_sssd (every machine), install_observability,
+    collect_job_logs, job_profiling and install_shared_storage:
+      slurmctld = ["10.0.0.2"]            # controllers, backups too
+      slurmdbd  = ["10.0.0.3"]
+      slurmd    = ["10.0.0.10", "10.0.0.11"]
+      login     = ["10.0.0.5"]            # login or sackd machines
+      slurmrestd = ["10.0.0.6"]
+  EOT
+  type = object({
+    slurmctld  = optional(list(string), [])
+    slurmdbd   = optional(list(string), [])
+    slurmd     = optional(list(string), [])
+    login      = optional(list(string), [])
+    slurmrestd = optional(list(string), [])
+  })
+  default  = {}
+  nullable = false
+
+  validation {
+    condition = alltrue([
+      for h in concat(var.cluster_hosts.slurmctld, var.cluster_hosts.slurmdbd, var.cluster_hosts.slurmd, var.cluster_hosts.login, var.cluster_hosts.slurmrestd) :
+      can(regex("^[A-Za-z0-9.:-]+$", h)) && h != "primary"
+    ])
+    error_message = "cluster_hosts must hold IP addresses or host names only."
+  }
+}
+
+# ---- Observability: Prometheus, Grafana, exporters ----------------------------------
+
+variable "install_observability" {
+  description = "Set up a monitoring machine (monitoring_host) as the vantage-observability Juju charm does: Prometheus scraping slurmctld's own metrics, a node exporter on every machine, the per-job exporter on every slurmd and the allocation exporter on the first slurmctld; Grafana with the Slurm dashboards, signing users in with their Vantage token and served at /grafana through the tunnel (install_tunnel). Needs cluster_hosts.slurmctld. Sets MetricsType=metrics/openmetrics in slurm.conf when it is not set."
+  type        = bool
+  default     = false
+}
+
+variable "monitoring_host" {
+  description = "The machine for Prometheus, Grafana, Loki and InfluxDB, reached like host. A machine of its own is best (2 cores, 4 GB, 40 GB disk for 15 days of metrics and 30 of logs). Required with install_observability."
+  type        = string
+  default     = ""
+}
+
+variable "metrics_retention_days" {
+  description = "How long Prometheus keeps metrics."
+  type        = number
+  default     = 15
+}
+
+variable "scrape_interval" {
+  description = "How often Prometheus scrapes, as a Prometheus duration."
+  type        = string
+  default     = "30s"
+}
+
+variable "metering" {
+  description = "With install_observability: Prometheus sends the billed Slurm usage series to the Vantage metering (https://apis.<env>/metering/v1/write) as the cluster's client, which must hold metering:slurm-usage:upsert, as the charm does. Needs vantage_url."
+  type        = bool
+  default     = true
+}
+
+variable "grafana_teams_sync" {
+  description = "With install_observability: mirror the cluster's Vantage teams into Grafana every minute (a team, its members and a folder of Slurm dashboards per Vantage team), and keep the Administrator folder to admins, as the charm does. Needs vantage_url."
+  type        = bool
+  default     = true
+}
+
+variable "grafana_owner_team" {
+  description = "The Vantage team whose Grafana folder holds the cluster's Slurm dashboards (v8x passes --team). Empty lets the sync pick it as the charm does."
+  type        = string
+  default     = ""
+}
+
+variable "grafana_version" {
+  description = "The Grafana OSS version installed from apt.grafana.com."
+  type        = string
+  default     = "13.3.2"
+}
+
+# ---- Job logs and job profiling ---------------------------------------------------------
+
+variable "collect_job_logs" {
+  description = "With install_observability: collect every job's output with Slurm 26.11's relay (RelayIOPlugin=relay_io/uds_json, RelayIODefaultEnabled=yes), a collector on each slurmd machine, and Loki on the monitoring machine. Grafana shows it in an organization of its own, \"Slurm job logs\", whose members are the Grafana admins only (grafana:admin): it holds every user's output. Needs Slurm 26.11 or newer. While a job is relayed, Slurm writes its output files as root, so disk quotas and ulimit -f do not apply to them."
+  type        = bool
+  default     = false
+}
+
+variable "job_log_retention_days" {
+  description = "How long Loki keeps job output."
+  type        = number
+  default     = 30
+}
+
+variable "job_profiling" {
+  description = "With install_observability: per-task CPU, memory, disk and network series of every job, written by Slurm's acct_gather_profile/influxdb plugin to InfluxDB on the monitoring machine, shown by the Job Profiling dashboard, as the charm's influxdb relation does."
+  type        = bool
+  default     = false
+}
+
+variable "job_profiling_retention_days" {
+  description = "How long InfluxDB keeps job profiles."
+  type        = number
+  default     = 7
+}
+
+# ---- Shared storage ----------------------------------------------------------------
+
+variable "install_shared_storage" {
+  description = <<-EOT
+    Share /home and /vref-work over NFS, as the bundle's vantage-nfs-server units
+    do: exported from nfs_server_host, /home mounted on cluster_hosts slurmctld,
+    slurmd and login, /vref-work (where vref runs jobs, with a 1777 directory for
+    this cluster) on slurmd and login. Before /home is mounted over a machine's
+    own, local users' SSH keys are copied to /etc/ssh/authorized_keys, so SSH as
+    ssh_user keeps working. Destroy unmounts and keeps the data.
+  EOT
+  type        = bool
+  default     = false
+}
+
+variable "nfs_server_host" {
+  description = "The machine that exports the shared storage, reached like host. Empty means monitoring_host."
+  type        = string
+  default     = ""
+}
+
+variable "nfs_export_root" {
+  description = "Where the NFS server keeps the shared directories (home and vref-work under it)."
+  type        = string
+  default     = "/srv/vantage"
+
+  validation {
+    condition     = can(regex("^/[A-Za-z0-9._/-]+$", var.nfs_export_root))
+    error_message = "nfs_export_root must be an absolute path."
+  }
+}
+
+variable "vref_work_root" {
+  description = "Where vref runs jobs on the compute nodes: vref-api names the directory <root>/<client_id>/<submission>, with /vref-work as its root, so change it only together with vref-api. Shared with install_shared_storage."
+  type        = string
+  default     = "/vref-work"
+
+  validation {
+    condition     = can(regex("^/[A-Za-z0-9._/-]+$", var.vref_work_root))
+    error_message = "vref_work_root must be an absolute path."
+  }
+}
+
 # ---- Removal -----------------------------------------------------------------
 
 variable "uninstall_on_destroy" {

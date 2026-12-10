@@ -6,7 +6,9 @@ It proves only that logic: the real systemd-setup, token and binaries are not
 involved. Real verification needs a VM from the Vantage image and a real
 cluster.
 
-Usage: stub_cdn.py PORT
+Usage: stub_cdn.py PORT [TLS_PORT CERT KEY]
+With TLS_PORT, the same is served over https too, on every interface (Grafana
+takes only an https key URL), with a certificate the test machines trust.
 Serves:
   POST /realms/vantage/protocol/openid-connect/token  -> {"access_token": "stub-token"}
   GET  /binaries/<name>/linux-amd64/<version>/<name>          the stub binary
@@ -18,8 +20,10 @@ does. The realm keys, like Keycloak's, need none.
 """
 import hashlib
 import json
+import ssl
 import sys
-from http.server import BaseHTTPRequestHandler, HTTPServer
+import threading
+from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
 
 TOKEN = "stub-token"
 JWKS_FILE = "/var/lib/stub-cdn/jwks.json"
@@ -171,4 +175,11 @@ class Handler(BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
+    if len(sys.argv) == 5:
+        # Every interface: Grafana on the monitoring machine reads the realm keys.
+        tls = ThreadingHTTPServer(("0.0.0.0", int(sys.argv[2])), Handler)
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.load_cert_chain(sys.argv[3], sys.argv[4])
+        tls.socket = ctx.wrap_socket(tls.socket, server_side=True)
+        threading.Thread(target=tls.serve_forever, daemon=True).start()
     HTTPServer(("127.0.0.1", int(sys.argv[1])), Handler).serve_forever()

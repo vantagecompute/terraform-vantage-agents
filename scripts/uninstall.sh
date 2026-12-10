@@ -1,7 +1,10 @@
 #!/bin/bash
 # Undo what the module installed for one component. Run as root by the
 # uninstall resources in main.tf when they are destroyed:
-#   uninstall.sh reconciler|vref|presence|tunnel|sssd|slurm-jwt|shared [forget]
+#   uninstall.sh COMPONENT [forget]
+# COMPONENT: reconciler vref presence tunnel sssd slurm-jwt shared node-exporter
+# job-exporter alloc-exporter relay-collector slurm-settings nfs-client
+# nfs-server monitoring
 #
 # With "forget" (uninstall_on_destroy = false) it changes nothing on the node
 # but the module's own notes about the component, so a later install takes the
@@ -49,7 +52,7 @@ failed() {
 
 [ "$(id -u)" -eq 0 ] || die "the uninstall script must run as root."
 if [ $# -lt 1 ] || [ $# -gt 2 ]; then
-  die "usage: uninstall.sh reconciler|vref|presence|tunnel|sssd|slurm-jwt|shared [forget]"
+  die "usage: uninstall.sh COMPONENT [forget]"
 fi
 [ $# -eq 1 ] || [ "$2" = forget ] || die "unknown mode $2"
 
@@ -107,6 +110,73 @@ remove_user() {
   fi
   if getent group "$name" >/dev/null; then
     groupdel "$name" || failed "could not remove the group $name"
+  fi
+}
+
+# Whether a component other than the one in state noted the name, in a file
+# named one of the rest of the arguments (users, pkg-users, pkg-groups).
+noted_elsewhere() {
+  local name=$1 state=$2 f args=() mine=()
+  shift 2
+  for f in "$@"; do
+    args+=(--include="$f")
+    mine+=(-e "$state/$f")
+  done
+  grep -rlxF "${args[@]}" -- "$name" "$STATE_DIR" 2>/dev/null \
+    | grep -vxF "${mine[@]}" | grep -q .
+}
+
+# Whether a package still installed creates the account, in sysusers.d
+# (rpcbind's _rpc) or its maintainer scripts (adduser statd in nfs-common's
+# postinst): it stays for that package, which would not start without it. Only
+# a command that creates it counts, joined across continued lines:
+# "prometheus" in python3-prometheus-client's postinst is a package name.
+still_needed() {
+  local name=$1 re f c
+  re=${name//./\\.}
+  f=$(grep -lsE "^[[:space:]]*[ugm]!?[[:space:]]+$re([[:space:]]|\$)" /usr/lib/sysusers.d/*.conf 2>/dev/null | head -n1)
+  if [ -z "$f" ]; then
+    # Not grep -q at the end of the pipe: pipefail would report sed's SIGPIPE.
+    # shellcheck disable=SC2143
+    while IFS= read -r c; do
+      if [ -n "$(sed -e ':a' -e '/\\$/N; s/\\\n//; ta' "$c" \
+        | grep -E "(adduser|useradd|addgroup|groupadd)[^#]*[[:space:]]$re([[:space:]\"';]|\$)")" ]; then
+        f=$c
+        break
+      fi
+    done < <(grep -lsw -- "$name" /var/lib/dpkg/info/*.preinst /var/lib/dpkg/info/*.postinst 2>/dev/null)
+  fi
+  [ -n "$f" ] || return 1
+  say "kept the account $name: $(basename "$f") still creates it"
+}
+
+# The system users and groups the packages' own scripts created (noted by
+# install_notes_after in lib.sh): Debian packages never remove them. A user another
+# component still claims stays, for that one to remove.
+remove_pkg_accounts() {
+  local state=$1 name gid
+  if [ -f "$state/pkg-users" ]; then
+    while IFS= read -r name; do
+      [ -n "$name" ] || continue
+      if noted_elsewhere "$name" "$state" users pkg-users; then
+        say "kept the user $name: another component uses it"
+        continue
+      fi
+      still_needed "$name" && continue
+      remove_user "$name"
+    done <"$state/pkg-users"
+  fi
+  if [ -f "$state/pkg-groups" ]; then
+    while IFS= read -r name; do
+      [ -n "$name" ] || continue
+      gid=$(getent group "$name" | cut -d: -f3) || continue
+      [ -n "$gid" ] || continue
+      noted_elsewhere "$name" "$state" pkg-groups users pkg-users && continue
+      still_needed "$name" && continue
+      # Still some user's primary group.
+      cut -d: -f4 /etc/passwd | grep -qxF "$gid" && continue
+      groupdel "$name" || failed "could not remove the group $name"
+    done <"$state/pkg-groups"
   fi
 }
 
@@ -190,6 +260,133 @@ remove_key_sync_if_unused() {
   fi
 }
 
+# ---- Packages, files and users a component noted (lib.sh) ----------------------
+
+# What purging these packages would also take away, beyond them.
+purge_also_takes() {
+  # shellcheck disable=SC2086 # one word per package
+  apt-get -s purge $1 2>/dev/null | awk '/^Purg /{print $2}' | grep -vxF -f <(printf '%s\n' $1) || true
+}
+
+# Remove the packages a component installed (STATE/packages), the
+# dependencies they brought (STATE/dpkg.added), then the system users their
+# scripts created. Packages another component or the site came to depend on
+# since stay, with a message: purging them would take those along.
+purge_noted() {
+  local state=$1 pkgs others
+  [ -f "$state/packages" ] || return 0
+  pkgs=$(cat "$state/packages")
+  export DEBIAN_FRONTEND=noninteractive
+  if [ -n "$pkgs" ]; then
+    others=$(purge_also_takes "$pkgs")
+    if [ -n "$others" ]; then
+      say "left $pkgs in place: removing them would also remove $(tr '\n' ' ' <<<"$others")"
+      return 0
+    fi
+    say "removing $pkgs"
+    # shellcheck disable=SC2086 # one word per option and package
+    apt-get $APT_WAIT purge -y -qq $pkgs || { failed "could not remove $pkgs"; return; }
+  fi
+  purge_leftovers "$state"
+  # Last, once no daemon of the dependencies runs as them: rpcbind (which
+  # nfs-common brings) runs as _rpc and comes back when it is killed.
+  remove_pkg_accounts "$state"
+}
+
+# Whether one of the component's installs added the package (STATE/dpkg.added),
+# or, for notes from an earlier release, the node did not have it before.
+added_here() {
+  local state=$1 pkg=$2
+  if [ -f "$state/dpkg.added" ]; then
+    grep -qxF -- "$pkg" "$state/dpkg.added"
+  else
+    [ -f "$state/dpkg.before" ] && ! grep -qxF -- "$pkg" "$state/dpkg.before"
+  fi
+}
+
+# The dependencies the component's installs brought, and nothing else: what
+# autoremove would take, then what it keeps because an installed package only
+# recommends it (libsystemd-shared recommends libpwquality1), one package at a
+# time, as long as purging it removes nothing outside the set.
+purge_leftovers() {
+  local state=$1 extra="" left="" kept="" pkg others changed=1
+  [ -f "$state/dpkg.added" ] || [ -f "$state/dpkg.before" ] || return 0
+  for pkg in $(apt-get -s autoremove 2>/dev/null | awk '/^Remv /{print $2}'); do
+    added_here "$state" "$pkg" && extra="$extra $pkg"
+  done
+  if [ -n "$extra" ]; then
+    # shellcheck disable=SC2086
+    apt-get $APT_WAIT purge -y -qq $extra || { failed "could not remove$extra"; return; }
+  fi
+  for pkg in $(dpkg-query -W -f='${Package}\t${Status}\n' | awk -F'\t' '$2 == "install ok installed" {print $1}'); do
+    added_here "$state" "$pkg" || continue
+    [ -n "$(apt-mark showauto "$pkg")" ] && left="$left $pkg"
+  done
+  while [ "$changed" = 1 ] && [ -n "$left" ] && [ -n "$(purge_also_takes "$left")" ]; do
+    changed=0
+    for pkg in $left; do
+      # shellcheck disable=SC2086,SC2143 # one word per package; -q could end the pipe early, which pipefail reports
+      if [ -n "$(purge_also_takes "$pkg" | grep -vxF -f <(printf '%s\n' $left))" ]; then
+        # shellcheck disable=SC2086
+        left=$(printf '%s\n' $left | grep -vxF "$pkg" | tr '\n' ' ')
+        kept="$kept $pkg"
+        changed=1
+      fi
+    done
+  done
+  [ -z "$kept" ] || say "left$kept in place: other packages need them"
+  left=${left% }
+  [ -n "$left" ] || return 0
+  others=$(purge_also_takes "$left")
+  if [ -z "$others" ]; then
+    # shellcheck disable=SC2086
+    apt-get $APT_WAIT purge -y -qq $left || failed "could not remove $left"
+  else
+    say "left $left in place: removing them would also remove $(tr '\n' ' ' <<<"$others")"
+  fi
+}
+
+# The files a component noted (unit_noted), then its system users.
+remove_noted() {
+  local state=$1 f u others
+  if [ -f "$state/files" ]; then
+    # The units stop first, so nothing runs from what goes next.
+    while IFS= read -r f; do
+      case $f in
+        *.service | *.timer | *.path | *.socket) disable_units "$(basename "$f")" ;;
+      esac
+    done <"$state/files"
+    # shellcheck disable=SC2094 # the list is only read
+    while IFS= read -r f; do
+      case $f in /?*) ;; *) continue ;; esac
+      # Shared with another component on this machine (Vector, a download): it stays for that one.
+      others=$(grep -lxF -- "$f" "$STATE_DIR"/*/files 2>/dev/null | grep -vxF "$state/files" || true)
+      [ -z "$others" ] && rm -rf -- "$f"
+    done <"$state/files"
+  fi
+  systemctl daemon-reload
+  if [ -f "$state/users" ]; then
+    while IFS= read -r u; do
+      [ -n "$u" ] || continue
+      if noted_elsewhere "$u" "$state" users pkg-users; then
+        say "kept the user $u: another component uses it"
+        continue
+      fi
+      still_needed "$u" && continue
+      remove_user "$u"
+    done <"$state/users"
+  fi
+}
+
+# A component's notes, once it is removed, and the module's directories when
+# nothing is left in them (machines other than host have no shared uninstall).
+forget_component() {
+  local state=$1
+  [ "$FAILED" = 0 ] || return 0
+  rm -rf "$state"
+  rmdir "$STATE_DIR/backup" "$STATE_DIR" "$STAGING_DIR" /etc/vantage 2>/dev/null || true
+}
+
 # ---- Components ----------------------------------------------------------------
 
 RECONCILER_UNITS="slurm-accounts-reconciler.service"
@@ -269,14 +466,13 @@ uninstall_tunnel() {
 }
 
 uninstall_sssd() {
-  local state="$STATE_DIR/sssd" pkgs="" extra="" pkg left others
+  local state="$STATE_DIR/sssd"
   local sshd_dropin=/etc/ssh/sshd_config.d/99-vantage-sssd.conf
   if [ ! -f "$state/packages" ]; then
     say "no complete record of an SSSD install by the module; nothing to undo"
     rm -rf "$state"
     return 0
   fi
-  pkgs=$(cat "$state/packages")
 
   if [ -e "$sshd_dropin" ]; then
     rm -f "$sshd_dropin"
@@ -300,44 +496,7 @@ uninstall_sssd() {
   fi
   find /var/lib/sss/db -maxdepth 1 -type f -delete 2>/dev/null || true
 
-  if [ -n "$pkgs" ]; then
-    say "removing $pkgs"
-    export DEBIAN_FRONTEND=noninteractive
-    # shellcheck disable=SC2086 # one word per option and package
-    apt-get $APT_WAIT purge -y -qq $pkgs || failed "could not remove $pkgs"
-    # The dependencies they brought (sssd, sssd-common, ...) and nothing else:
-    # only what autoremove would take and the node did not have before.
-    if [ "$FAILED" = 0 ] && [ -f "$state/dpkg.before" ]; then
-      for pkg in $(apt-get -s autoremove 2>/dev/null | awk '/^Remv /{print $2}'); do
-        grep -qxF "$pkg" "$state/dpkg.before" || extra="$extra $pkg"
-      done
-      if [ -n "$extra" ]; then
-        # shellcheck disable=SC2086
-        apt-get $APT_WAIT purge -y -qq $extra || failed "could not remove$extra"
-      fi
-    fi
-    # What autoremove keeps because an installed package only recommends it
-    # (libsystemd-shared recommends libpwquality1, which libpam-pwquality
-    # brought with sssd): every package the node did not have before that is
-    # still marked automatic, as long as purging them removes nothing else.
-    if [ "$FAILED" = 0 ] && [ -f "$state/dpkg.before" ]; then
-      left=""
-      for pkg in $(dpkg-query -W -f='${Package}\t${Status}\n' | awk -F'\t' '$2 == "install ok installed" {print $1}'); do
-        grep -qxF "$pkg" "$state/dpkg.before" && continue
-        [ -n "$(apt-mark showauto "$pkg")" ] && left="$left $pkg"
-      done
-      if [ -n "$left" ]; then
-        # shellcheck disable=SC2086
-        others=$(apt-get -s purge $left 2>/dev/null | awk '/^Purg /{sub(/:.*/, "", $2); print $2}' | grep -vxF -f <(printf '%s\n' $left) || true)
-        if [ -z "$others" ]; then
-          # shellcheck disable=SC2086
-          apt-get $APT_WAIT purge -y -qq $left || failed "could not remove$left"
-        else
-          say "left$left in place: removing them would also remove $(tr '\n' ' ' <<<"$others")"
-        fi
-      fi
-    fi
-  fi
+  purge_noted "$state"
 
   # sssd that was there before the module goes back to how it was.
   if systemctl cat sssd.service >/dev/null 2>&1; then
@@ -353,10 +512,8 @@ uninstall_sssd() {
   if [ -f "$state/nsswitch.conf" ]; then
     cp -p "$state/nsswitch.conf" /etc/nsswitch.conf || failed "could not put back /etc/nsswitch.conf"
   fi
-  if [ "$FAILED" = 0 ]; then
-    rm -rf "$state"
-    say "removed the module's SSSD setup"
-  fi
+  forget_component "$state"
+  [ "$FAILED" = 0 ] && say "removed the module's SSSD setup"
 }
 
 # Slurm's token settings (configure_slurm_jwt): slurm_jwt.py takes back what it
@@ -378,6 +535,182 @@ uninstall_slurm_jwt() {
   rm -rf "$state"
   rmdir "$STATE_DIR" 2>/dev/null || true
   systemctl daemon-reload
+}
+
+# ---- Monitoring, exporters, job logs, shared storage, Slurm settings -----------------
+
+uninstall_node_exporter() {
+  local state="$STATE_DIR/node-exporter"
+  purge_noted "$state"
+  forget_component "$state"
+}
+
+uninstall_job_exporter() {
+  local state="$STATE_DIR/job-exporter"
+  remove_noted "$state"
+  purge_noted "$state"
+  forget_component "$state"
+}
+
+uninstall_alloc_exporter() {
+  local state="$STATE_DIR/alloc-exporter"
+  remove_noted "$state"
+  forget_component "$state"
+}
+
+uninstall_relay_collector() {
+  local state="$STATE_DIR/relay-collector"
+  remove_noted "$state"
+  if [ -f "$state/qlen.before" ]; then
+    sysctl -q -w "net.unix.max_dgram_qlen=$(cat "$state/qlen.before")" || true
+  fi
+  forget_component "$state"
+}
+
+uninstall_slurm_settings() {
+  local state="$STATE_DIR/slurm-settings"
+  if [ -f "$state/slurm_settings.py" ]; then
+    python3 -I "$state/slurm_settings.py" remove --state "$state" || failed "could not put back Slurm's own settings"
+  fi
+  forget_component "$state"
+}
+
+uninstall_nfs_client() {
+  local state="$STATE_DIR/nfs-client" point user _
+  if [ -f "$state/mounts" ]; then
+    while IFS= read -r point; do
+      [ -n "$point" ] || continue
+      # The NFS mount, then the automount systemd made from fstab under it.
+      for _ in 1 2 3; do
+        findmnt -n -t nfs4,autofs "$point" >/dev/null || break
+        umount "$point" 2>/dev/null || break
+      done
+      if findmnt -n -t nfs4,autofs "$point" >/dev/null; then
+        # Still in use (a shell in a home directory): detach it now, and the
+        # last user lets go of it. The data is on the server.
+        say "$point is in use; detaching it"
+        for _ in 1 2 3; do
+          findmnt -n -t nfs4,autofs "$point" >/dev/null || break
+          umount -l "$point" 2>/dev/null || break
+        done
+      fi
+      findmnt -n -t nfs4,autofs "$point" >/dev/null && failed "could not unmount $point"
+    done <"$state/mounts"
+  fi
+  [ "$FAILED" = 0 ] || return 0
+  if grep -q ' # terraform-vantage-agents$' /etc/fstab; then
+    grep -v ' # terraform-vantage-agents$' /etc/fstab >"$state/fstab.new" && cat "$state/fstab.new" >/etc/fstab
+    rm -f "$state/fstab.new"
+    systemctl daemon-reload
+  fi
+  if [ -f "$state/made" ]; then
+    while IFS= read -r point; do
+      [ -n "$point" ] || continue
+      rmdir "$point" 2>/dev/null || true
+    done <"$state/made"
+  fi
+  # The keys stay readable from /home again before sshd stops looking here.
+  if [ -e /etc/ssh/sshd_config.d/98-vantage-agents-keys.conf ]; then
+    rm -f /etc/ssh/sshd_config.d/98-vantage-agents-keys.conf
+    if sshd -t 2>/dev/null; then
+      systemctl reload ssh.service 2>/dev/null || systemctl reload sshd.service 2>/dev/null || true
+    fi
+  fi
+  if [ -f "$state/keys" ]; then
+    while IFS= read -r user; do
+      [ -n "$user" ] && rm -f "/etc/ssh/authorized_keys/$user"
+    done <"$state/keys"
+    rmdir /etc/ssh/authorized_keys 2>/dev/null || true
+  fi
+  purge_noted "$state"
+  forget_component "$state"
+}
+
+uninstall_nfs_server() {
+  local state="$STATE_DIR/nfs-server" d
+  remove_noted "$state"
+  exportfs -ra 2>/dev/null || true
+  # Data stays: only the directories the module made, and only while empty.
+  if [ -f "$state/dirs" ]; then
+    for d in $(tac "$state/dirs"); do
+      [ -d "$d" ] || continue
+      case $d in */vref-work) rmdir "$d"/* 2>/dev/null || true ;; esac
+      rmdir "$d" 2>/dev/null || say "left $d in place: it holds data"
+    done
+  fi
+  purge_noted "$state"
+  forget_component "$state"
+}
+
+# A Grafana the machine had before the module: its data sources and the logs
+# organization go through its API (deleting the provisioning file does not
+# delete a data source). The teams and folders the team sync made stay: they
+# hold dashboards people may have changed.
+grafana_site_cleanup() {
+  local state=$1 addr cfg id uid
+  [ -s "$state/grafana-admin-password" ] || return 0
+  addr=$(sed -n 's/^GF_SERVER_HTTP_ADDR=//p' /etc/grafana/vantage-agents.env 2>/dev/null)
+  [ -n "$addr" ] || return 0
+  cfg=$(mktemp)
+  printf 'user = "admin:%s"\n' "$(cat "$state/grafana-admin-password")" >"$cfg"
+  if ! curl -fsS -o /dev/null -K "$cfg" "http://$addr:3000/api/user" 2>/dev/null; then
+    say "left the module's data sources and logs organization in Grafana: it does not answer on $addr:3000"
+    rm -f "$cfg"
+    return 0
+  fi
+  for uid in prometheus influxdb; do
+    curl -fsS -o /dev/null -K "$cfg" -X DELETE "http://$addr:3000/api/datasources/uid/$uid" 2>/dev/null || true
+  done
+  id=$(curl -fsS -K "$cfg" "http://$addr:3000/api/orgs/name/Slurm%20job%20logs" 2>/dev/null \
+    | python3 -I -c 'import json, sys; print(int(json.load(sys.stdin)["id"]))' 2>/dev/null) || id=""
+  if [ -n "$id" ]; then
+    curl -fsS -o /dev/null -K "$cfg" -X DELETE "http://$addr:3000/api/orgs/$id" || failed "could not remove the Slurm job logs organization from Grafana"
+  fi
+  rm -f "$cfg"
+  say "removed the module's data sources and logs organization from the machine's Grafana; its synced teams and folders stay"
+}
+
+uninstall_monitoring() {
+  local state="$STATE_DIR/monitoring" grafana_ours=0 influx_ours=0
+  [ "$(cat "$state/grafana-apt/packages" 2>/dev/null)" = grafana ] && grafana_ours=1
+  [ "$(cat "$state/influx/packages" 2>/dev/null)" = influxdb ] && influx_ours=1
+  disable_units vantage-grafana-teams.timer vantage-grafana-log-org.timer
+  [ "$grafana_ours" = 1 ] || grafana_site_cleanup "$state"
+  remove_noted "$state"
+  # The drop-in directory, when nothing of the site's is in it.
+  rmdir /etc/systemd/system/grafana-server.service.d 2>/dev/null || true
+  if [ "$influx_ours" = 1 ]; then
+    disable_units influxdb.service
+    # The package's postrm runs "systemctl disable influxdb" after dpkg has
+    # removed the unit, and fails with it: a copy in /run keeps the unit
+    # known while the scripts run.
+    if [ -e /usr/lib/systemd/system/influxdb.service ]; then
+      cp /usr/lib/systemd/system/influxdb.service /run/systemd/system/influxdb.service
+      systemctl daemon-reload
+    fi
+    purge_noted "$state/influx"
+    rm -f /run/systemd/system/influxdb.service
+    systemctl daemon-reload
+    rm -rf /var/lib/influxdb /etc/influxdb
+  fi
+  if [ "$grafana_ours" = 1 ]; then
+    disable_units grafana-server.service
+    purge_noted "$state/grafana-apt"
+    rm -rf /var/lib/grafana /etc/grafana /var/log/grafana /etc/default/grafana-server
+  else
+    # The site's Grafana, back to its own settings (an earlier release of the
+    # module wrote them into /etc/default/grafana-server).
+    if [ -f /etc/default/grafana-server ]; then
+      sed -i '/^# --- terraform-vantage-agents (managed) BEGIN ---$/,/^# --- terraform-vantage-agents (managed) END ---$/d' /etc/default/grafana-server
+    fi
+    systemctl try-restart grafana-server.service || true
+  fi
+  rm -rf /etc/vantage/grafana-teams /opt/vantage-agents/grafana-log-org
+  rmdir /opt/vantage-agents 2>/dev/null || true
+  # shellcheck disable=SC2086 # one word per option
+  apt-get $APT_WAIT update -qq >/dev/null 2>&1 || true
+  purge_noted "$state/apt"
+  forget_component "$state"
 }
 
 uninstall_shared() {
@@ -418,6 +751,15 @@ forget() {
       forget_binary vantage-auth-proxy vantage-auth-proxy.service vantage-auth-proxy.path
       ;;
     sssd) rm -rf "$STATE_DIR/sssd" ;;
+    slurm-settings)
+      if [ -f "$STATE_DIR/slurm-settings/slurm_settings.py" ]; then
+        python3 -I "$STATE_DIR/slurm-settings/slurm_settings.py" forget --state "$STATE_DIR/slurm-settings" || die "could not update the notes about Slurm's settings"
+      fi
+      rm -rf "$STATE_DIR/slurm-settings"
+      ;;
+    node-exporter | job-exporter | alloc-exporter | relay-collector | nfs-client | nfs-server | monitoring)
+      rm -rf "${STATE_DIR:?}/$1"
+      ;;
     slurm-jwt)
       # Slurm keeps the settings and the hourly refresh; a later remove takes
       # Slurm as it is now.
@@ -445,6 +787,14 @@ case $1 in
   sssd) uninstall_sssd ;;
   slurm-jwt) uninstall_slurm_jwt ;;
   shared) uninstall_shared ;;
+  node-exporter) uninstall_node_exporter ;;
+  job-exporter) uninstall_job_exporter ;;
+  alloc-exporter) uninstall_alloc_exporter ;;
+  relay-collector) uninstall_relay_collector ;;
+  slurm-settings) uninstall_slurm_settings ;;
+  nfs-client) uninstall_nfs_client ;;
+  nfs-server) uninstall_nfs_server ;;
+  monitoring) uninstall_monitoring ;;
   *) die "unknown component $1" ;;
 esac
 

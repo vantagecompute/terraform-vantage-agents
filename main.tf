@@ -50,8 +50,9 @@ locals {
   ldap_base_dn      = "dc=vantagecompute,dc=ai"
   # One install or uninstall at a time on the node: Terraform may run an
   # uninstall (a component turned off) next to an install, and both rewrite
-  # shared files such as /etc/vantage/artifacts.lock.
-  run_as_root = "if [ \"$(id -u)\" -eq 0 ]; then flock /run/terraform-vantage-agents.lock bash %s; else sudo -n flock /run/terraform-vantage-agents.lock bash %s; fi"
+  # shared files such as /etc/vantage/artifacts.lock. From /: a session that
+  # starts in the SSH user's NFS home would keep it mounted.
+  run_as_root = "cd / && if [ \"$(id -u)\" -eq 0 ]; then flock /run/terraform-vantage-agents.lock bash %s; else sudo -n flock /run/terraform-vantage-agents.lock bash %s; fi"
 
   # ---- Tunnel ----------------------------------------------------------------
   # The same values the vantage-cluster-tunnel charm and v8x write.
@@ -95,6 +96,20 @@ locals {
       application     = var.proxy_endpoints[name].application
       login_param     = var.proxy_endpoints[name].login_param
     }],
+    # Grafana on the monitoring machine, as the vantage-observability charm
+    # publishes it: Grafana checks the user's Vantage token itself.
+    var.install_observability && var.monitoring_host != "" ? [{
+      name            = "grafana"
+      prefix          = "/grafana"
+      target          = "http://${can(regex(":", var.monitoring_host)) ? "[${var.monitoring_host}]" : var.monitoring_host}:3000"
+      cafile          = ""
+      pq              = false
+      token_header    = "X-JWT-Assertion"
+      omit_cluster    = true
+      browser_session = true
+      application     = true
+      login_param     = "auth_token"
+    }] : [],
   )
 
   # ---- SSSD --------------------------------------------------------------------
@@ -159,9 +174,6 @@ locals {
         TUNNEL_CLIENT_DIR     = local.tunnel_client_dir
         AUTH_PROXY_CA_FILE    = local.slurmrestd_tls_ca_file
       }
-      sssd = {
-        SSSD_DOMAIN = local.sssd_domain
-      }
       # Not merged with common: the Slurm machines need no credentials.
       slurm_jwt = {
         STATE_DIR = local.state_dir
@@ -172,7 +184,7 @@ locals {
 
   install_env = merge(
     {
-      for component in ["reconciler", "vref", "presence", "tunnel", "sssd"] : component => templatefile(
+      for component in ["reconciler", "vref", "presence", "tunnel"] : component => templatefile(
         "${path.module}/templates/install.env.tftpl",
         { settings = merge(local.shell_settings.common, local.shell_settings[component]) }
       )
@@ -249,7 +261,6 @@ locals {
     vref       = "/tmp/vantage-agents-vref-agent"
     presence   = "/tmp/vantage-agents-presence-agent"
     tunnel     = "/tmp/vantage-agents-tunnel"
-    sssd       = "/tmp/vantage-agents-sssd"
     slurm_jwt  = "/tmp/vantage-agents-slurm-jwt"
   }
 
@@ -370,53 +381,9 @@ resource "terraform_data" "vref_agent" {
   }
 }
 
-resource "terraform_data" "sssd" {
-  count      = var.install_sssd ? 1 : 0
-  depends_on = [terraform_data.reconciler, terraform_data.vref_agent, terraform_data.uninstall_sssd]
-
-  triggers_replace = [sha256(join("\n", [
-    local.install_env.sssd,
-    local.sssd_conf,
-    file("${path.module}/scripts/lib.sh"),
-    file("${path.module}/scripts/sssd.sh"),
-  ]))]
-
-  connection {
-    type        = "ssh"
-    host        = var.host
-    port        = var.ssh_port
-    user        = var.ssh_user
-    private_key = var.ssh_private_key
-    agent       = false
-  }
-
-  provisioner "remote-exec" {
-    inline = ["rm -rf ${local.stage.sssd}", "mkdir -m 0700 ${local.stage.sssd}"]
-  }
-  provisioner "file" {
-    content     = local.install_env.sssd
-    destination = "${local.stage.sssd}/install.env"
-  }
-  provisioner "file" {
-    source      = "${path.module}/scripts/lib.sh"
-    destination = "${local.stage.sssd}/lib.sh"
-  }
-  provisioner "file" {
-    source      = "${path.module}/scripts/sssd.sh"
-    destination = "${local.stage.sssd}/sssd.sh"
-  }
-  provisioner "file" {
-    content     = local.sssd_conf
-    destination = "${local.stage.sssd}/sssd.conf"
-  }
-  provisioner "remote-exec" {
-    inline = [format(local.run_as_root, "${local.stage.sssd}/sssd.sh", "${local.stage.sssd}/sssd.sh")]
-  }
-}
-
 resource "terraform_data" "tunnel" {
   count      = var.install_tunnel ? 1 : 0
-  depends_on = [terraform_data.reconciler, terraform_data.vref_agent, terraform_data.sssd, terraform_data.uninstall_tunnel]
+  depends_on = [terraform_data.reconciler, terraform_data.vref_agent, terraform_data.nodes, terraform_data.uninstall_tunnel]
 
   triggers_replace = [sha256(join("\n", [
     local.install_env.tunnel,
@@ -494,7 +461,7 @@ resource "terraform_data" "presence_agent" {
   count = var.install_presence_agent ? 1 : 0
   # Last, Slurm's trust in Vantage tokens included: Connected in Vantage means
   # the cluster answers.
-  depends_on = [terraform_data.reconciler, terraform_data.vref_agent, terraform_data.sssd, terraform_data.tunnel, terraform_data.slurm_jwt, terraform_data.uninstall_presence_agent]
+  depends_on = [terraform_data.reconciler, terraform_data.vref_agent, terraform_data.tunnel, terraform_data.slurm_jwt, terraform_data.servers, terraform_data.nodes, terraform_data.settings, terraform_data.uninstall_presence_agent]
 
   triggers_replace = [sha256(join("\n", [
     local.install_env.presence,
@@ -619,7 +586,7 @@ resource "terraform_data" "uninstall_shared" {
   }
   provisioner "remote-exec" {
     when   = destroy
-    inline = ["d=/tmp/vantage-agents-uninstall-${self.input.component}; mode=; [ '${self.input.enabled}' = true ] || mode=forget; if [ \"$(id -u)\" -eq 0 ]; then flock /run/terraform-vantage-agents.lock bash $d/uninstall.sh ${self.input.component} $mode; else sudo -n flock /run/terraform-vantage-agents.lock bash $d/uninstall.sh ${self.input.component} $mode; fi; rc=$?; rm -rf $d; exit $rc"]
+    inline = ["cd /; d=/tmp/vantage-agents-uninstall-${self.input.component}; mode=; [ '${self.input.enabled}' = true ] || mode=forget; if [ \"$(id -u)\" -eq 0 ]; then flock /run/terraform-vantage-agents.lock bash $d/uninstall.sh ${self.input.component} $mode; else sudo -n flock /run/terraform-vantage-agents.lock bash $d/uninstall.sh ${self.input.component} $mode; fi; rc=$?; rm -rf $d; exit $rc"]
   }
 }
 
@@ -652,7 +619,7 @@ resource "terraform_data" "uninstall_reconciler" {
   }
   provisioner "remote-exec" {
     when   = destroy
-    inline = ["d=/tmp/vantage-agents-uninstall-${self.input.component}; mode=; [ '${self.input.enabled}' = true ] || mode=forget; if [ \"$(id -u)\" -eq 0 ]; then flock /run/terraform-vantage-agents.lock bash $d/uninstall.sh ${self.input.component} $mode; else sudo -n flock /run/terraform-vantage-agents.lock bash $d/uninstall.sh ${self.input.component} $mode; fi; rc=$?; rm -rf $d; exit $rc"]
+    inline = ["cd /; d=/tmp/vantage-agents-uninstall-${self.input.component}; mode=; [ '${self.input.enabled}' = true ] || mode=forget; if [ \"$(id -u)\" -eq 0 ]; then flock /run/terraform-vantage-agents.lock bash $d/uninstall.sh ${self.input.component} $mode; else sudo -n flock /run/terraform-vantage-agents.lock bash $d/uninstall.sh ${self.input.component} $mode; fi; rc=$?; rm -rf $d; exit $rc"]
   }
 }
 
@@ -686,47 +653,13 @@ resource "terraform_data" "uninstall_vref_agent" {
   }
   provisioner "remote-exec" {
     when   = destroy
-    inline = ["d=/tmp/vantage-agents-uninstall-${self.input.component}; mode=; [ '${self.input.enabled}' = true ] || mode=forget; if [ \"$(id -u)\" -eq 0 ]; then flock /run/terraform-vantage-agents.lock bash $d/uninstall.sh ${self.input.component} $mode; else sudo -n flock /run/terraform-vantage-agents.lock bash $d/uninstall.sh ${self.input.component} $mode; fi; rc=$?; rm -rf $d; exit $rc"]
-  }
-}
-
-resource "terraform_data" "uninstall_sssd" {
-  count      = var.install_sssd ? 1 : 0
-  depends_on = [terraform_data.uninstall_shared, terraform_data.uninstall_reconciler, terraform_data.uninstall_vref_agent]
-
-  input = {
-    component  = "sssd"
-    enabled    = var.uninstall_on_destroy
-    connection = local.connection
-  }
-
-  connection {
-    type        = "ssh"
-    host        = self.input.connection.host
-    port        = self.input.connection.port
-    user        = self.input.connection.user
-    private_key = self.input.connection.private_key
-    agent       = false
-  }
-
-  provisioner "remote-exec" {
-    when   = destroy
-    inline = ["rm -rf /tmp/vantage-agents-uninstall-${self.input.component}", "mkdir -m 0700 /tmp/vantage-agents-uninstall-${self.input.component}"]
-  }
-  provisioner "file" {
-    when        = destroy
-    source      = "${path.module}/scripts/uninstall.sh"
-    destination = "/tmp/vantage-agents-uninstall-${self.input.component}/uninstall.sh"
-  }
-  provisioner "remote-exec" {
-    when   = destroy
-    inline = ["d=/tmp/vantage-agents-uninstall-${self.input.component}; mode=; [ '${self.input.enabled}' = true ] || mode=forget; if [ \"$(id -u)\" -eq 0 ]; then flock /run/terraform-vantage-agents.lock bash $d/uninstall.sh ${self.input.component} $mode; else sudo -n flock /run/terraform-vantage-agents.lock bash $d/uninstall.sh ${self.input.component} $mode; fi; rc=$?; rm -rf $d; exit $rc"]
+    inline = ["cd /; d=/tmp/vantage-agents-uninstall-${self.input.component}; mode=; [ '${self.input.enabled}' = true ] || mode=forget; if [ \"$(id -u)\" -eq 0 ]; then flock /run/terraform-vantage-agents.lock bash $d/uninstall.sh ${self.input.component} $mode; else sudo -n flock /run/terraform-vantage-agents.lock bash $d/uninstall.sh ${self.input.component} $mode; fi; rc=$?; rm -rf $d; exit $rc"]
   }
 }
 
 resource "terraform_data" "uninstall_tunnel" {
   count      = var.install_tunnel ? 1 : 0
-  depends_on = [terraform_data.uninstall_shared, terraform_data.uninstall_reconciler, terraform_data.uninstall_vref_agent, terraform_data.uninstall_sssd]
+  depends_on = [terraform_data.uninstall_shared, terraform_data.uninstall_reconciler, terraform_data.uninstall_vref_agent, terraform_data.uninstall_nodes]
 
   input = {
     component  = "tunnel"
@@ -754,13 +687,13 @@ resource "terraform_data" "uninstall_tunnel" {
   }
   provisioner "remote-exec" {
     when   = destroy
-    inline = ["d=/tmp/vantage-agents-uninstall-${self.input.component}; mode=; [ '${self.input.enabled}' = true ] || mode=forget; if [ \"$(id -u)\" -eq 0 ]; then flock /run/terraform-vantage-agents.lock bash $d/uninstall.sh ${self.input.component} $mode; else sudo -n flock /run/terraform-vantage-agents.lock bash $d/uninstall.sh ${self.input.component} $mode; fi; rc=$?; rm -rf $d; exit $rc"]
+    inline = ["cd /; d=/tmp/vantage-agents-uninstall-${self.input.component}; mode=; [ '${self.input.enabled}' = true ] || mode=forget; if [ \"$(id -u)\" -eq 0 ]; then flock /run/terraform-vantage-agents.lock bash $d/uninstall.sh ${self.input.component} $mode; else sudo -n flock /run/terraform-vantage-agents.lock bash $d/uninstall.sh ${self.input.component} $mode; fi; rc=$?; rm -rf $d; exit $rc"]
   }
 }
 
 resource "terraform_data" "uninstall_presence_agent" {
   count      = var.install_presence_agent ? 1 : 0
-  depends_on = [terraform_data.uninstall_shared, terraform_data.uninstall_reconciler, terraform_data.uninstall_vref_agent, terraform_data.uninstall_sssd, terraform_data.uninstall_tunnel, terraform_data.uninstall_slurm_jwt]
+  depends_on = [terraform_data.uninstall_shared, terraform_data.uninstall_reconciler, terraform_data.uninstall_vref_agent, terraform_data.uninstall_tunnel, terraform_data.uninstall_slurm_jwt, terraform_data.uninstall_servers, terraform_data.uninstall_nodes, terraform_data.uninstall_settings]
 
   input = {
     component  = "presence"
@@ -788,7 +721,7 @@ resource "terraform_data" "uninstall_presence_agent" {
   }
   provisioner "remote-exec" {
     when   = destroy
-    inline = ["d=/tmp/vantage-agents-uninstall-${self.input.component}; mode=; [ '${self.input.enabled}' = true ] || mode=forget; if [ \"$(id -u)\" -eq 0 ]; then flock /run/terraform-vantage-agents.lock bash $d/uninstall.sh ${self.input.component} $mode; else sudo -n flock /run/terraform-vantage-agents.lock bash $d/uninstall.sh ${self.input.component} $mode; fi; rc=$?; rm -rf $d; exit $rc"]
+    inline = ["cd /; d=/tmp/vantage-agents-uninstall-${self.input.component}; mode=; [ '${self.input.enabled}' = true ] || mode=forget; if [ \"$(id -u)\" -eq 0 ]; then flock /run/terraform-vantage-agents.lock bash $d/uninstall.sh ${self.input.component} $mode; else sudo -n flock /run/terraform-vantage-agents.lock bash $d/uninstall.sh ${self.input.component} $mode; fi; rc=$?; rm -rf $d; exit $rc"]
   }
 }
 
@@ -823,6 +756,6 @@ resource "terraform_data" "uninstall_slurm_jwt" {
   }
   provisioner "remote-exec" {
     when   = destroy
-    inline = ["d=/tmp/vantage-agents-uninstall-${self.input.component}; mode=; [ '${self.input.enabled}' = true ] || mode=forget; if [ \"$(id -u)\" -eq 0 ]; then flock /run/terraform-vantage-agents.lock bash $d/uninstall.sh ${self.input.component} $mode; else sudo -n flock /run/terraform-vantage-agents.lock bash $d/uninstall.sh ${self.input.component} $mode; fi; rc=$?; rm -rf $d; exit $rc"]
+    inline = ["cd /; d=/tmp/vantage-agents-uninstall-${self.input.component}; mode=; [ '${self.input.enabled}' = true ] || mode=forget; if [ \"$(id -u)\" -eq 0 ]; then flock /run/terraform-vantage-agents.lock bash $d/uninstall.sh ${self.input.component} $mode; else sudo -n flock /run/terraform-vantage-agents.lock bash $d/uninstall.sh ${self.input.component} $mode; fi; rc=$?; rm -rf $d; exit $rc"]
   }
 }

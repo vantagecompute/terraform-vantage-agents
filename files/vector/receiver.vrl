@@ -1,0 +1,44 @@
+# On the monitoring machine: a relay_io record from a compute node, shaped for
+# Loki. Stream labels: cluster, node, slurm_component (job for output lines,
+# job_event for job and step starts and ends) and slurm_stream. Structured
+# metadata (slurm_job_id, slurm_user, ...) carries only what the record has:
+# output lines name no partition or account, job events no task.
+if !is_object(.slurm) || !is_string(.type) || !is_integer(.time) {
+  abort
+}
+slurm = object!(.slurm)
+kind = string!(.type)
+time = int!(.time)
+stream = to_string(.stream) ?? "stdout"
+body = to_string(.body) ?? ""
+partial = .partial == true
+
+meta = {}
+if slurm.job_id != null { meta.job_id = to_string(slurm.job_id) ?? "" }
+if slurm.sluid != null { meta.sluid = to_string(slurm.sluid) ?? "" }
+if slurm.user_name != null { meta.user = to_string(slurm.user_name) ?? "" }
+if slurm.partition != null { meta.partition = to_string(slurm.partition) ?? "" }
+if slurm.account != null { meta.account = to_string(slurm.account) ?? "" }
+if slurm.step_id != null { meta.step = to_string(slurm.step_id) ?? "" }
+if slurm.task_id_global != null { meta.task = to_string(slurm.task_id_global) ?? "" }
+
+. = {}
+.timestamp = from_unix_timestamp!(time, unit: "nanoseconds")
+.cluster = to_string(slurm.cluster) ?? "unknown"
+.node = to_string(slurm.node) ?? "unknown"
+.meta = meta
+if kind == "log" {
+  .component = "job"
+  .stream = stream
+  .message = body
+  if partial { .meta.partial = "true" }
+} else {
+  .component = "job_event"
+  .stream = "event"
+  details = [kind]
+  if meta.step != null { details = push(details, "step=" + string!(meta.step)) }
+  if meta.partition != null { details = push(details, "partition=" + string!(meta.partition)) }
+  if meta.account != null { details = push(details, "account=" + string!(meta.account)) }
+  if slurm.restart_count != null { details = push(details, "restarts=" + (to_string(slurm.restart_count) ?? "")) }
+  .message = join(details, " ")
+}

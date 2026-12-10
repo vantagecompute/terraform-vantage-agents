@@ -341,3 +341,203 @@ UNIT
   # the copies are current now, because the installer just made them.
   systemctl enable vantage-agents-jwt-key-sync.service
 }
+
+# ---- Packages, noted so uninstall removes only what the module brought ----------
+# apt-get, unlike apt, does not wait for the dpkg lock, which unattended
+# upgrades often hold on a node that has just booted.
+APT_WAIT="-o DPkg::Lock::Timeout=600"
+
+installed_packages() {
+  dpkg-query -W -f='${Package}\t${Status}\n' | awk -F'\t' '$2 == "install ok installed" {print $1}' | sort
+}
+
+# Install packages for one component, noting first (once) what the node had,
+# so scripts/uninstall.sh (purge_noted) removes only the packages this
+# component brought and their dependencies. Takes the component's state
+# directory, then the packages.
+apt_install_noted() {
+  local state=$1 pkg missing=""
+  shift
+  install -d -m 0700 -o root -g root "$state"
+  if [ ! -f "$state/packages" ]; then
+    for pkg in "$@"; do
+      dpkg-query -W -f='${Status}' "$pkg" 2>/dev/null | grep -q 'install ok installed' || missing="$missing $pkg"
+    done
+    installed_packages >"$state/dpkg.before"
+    # Written last: it marks the record as complete.
+    echo "${missing# }" >"$state/packages"
+  fi
+  missing=""
+  for pkg in "$@"; do
+    dpkg-query -W -f='${Status}' "$pkg" 2>/dev/null | grep -q 'install ok installed' || missing="$missing $pkg"
+  done
+  [ -n "$missing" ] || return 0
+  say "installing$missing"
+  export DEBIAN_FRONTEND=noninteractive
+  install_notes_before "$state"
+  # shellcheck disable=SC2086 # one word per option and package
+  apt-get $APT_WAIT update -qq
+  # shellcheck disable=SC2086
+  apt-get $APT_WAIT install -y -qq --no-install-recommends $missing
+  install_notes_after "$state"
+  mark_changed
+}
+
+# ---- What a package install added ------------------------------------------------
+# The packages, and the system users and groups their own scripts created
+# (grafana, influxdb, prometheus, statd, _rpc: Debian never deletes those on
+# purge), noted around each install; the machine-wide lock makes the
+# difference exact. scripts/uninstall.sh removes exactly these, unless another
+# component still claims a user. A run that fails half way keeps its baseline,
+# so the next run still notes what the failed one added.
+install_notes_before() {
+  local state=$1
+  [ -f "$state/.users.before" ] || getent passwd | cut -d: -f1 | sort >"$state/.users.before"
+  [ -f "$state/.groups.before" ] || getent group | cut -d: -f1 | sort >"$state/.groups.before"
+  [ -f "$state/.dpkg.before-run" ] || installed_packages >"$state/.dpkg.before-run"
+}
+
+install_notes_after() {
+  local state=$1 f
+  getent passwd | cut -d: -f1 | sort | comm -13 "$state/.users.before" - >>"$state/pkg-users"
+  getent group | cut -d: -f1 | sort | comm -13 "$state/.groups.before" - >>"$state/pkg-groups"
+  installed_packages | comm -13 "$state/.dpkg.before-run" - >>"$state/dpkg.added"
+  for f in pkg-users pkg-groups dpkg.added; do
+    sort -u -o "$state/$f" "$state/$f"
+  done
+  rm -f "$state/.users.before" "$state/.groups.before" "$state/.dpkg.before-run"
+}
+
+# Whether a component other than the one in state noted the user.
+claimed_elsewhere() {
+  local name=$1 state=$2
+  grep -rlxF --include=users --include=pkg-users -- "$name" "$STATE_DIR" 2>/dev/null \
+    | grep -vxF -e "$state/users" -e "$state/pkg-users" | grep -q .
+}
+
+# Share users another component of the module made (node-exporter and
+# Prometheus both run as prometheus): the last component removed takes them.
+claim_users() {
+  local state=$1 name
+  shift
+  for name in "$@"; do
+    if id -u "$name" >/dev/null 2>&1 && claimed_elsewhere "$name" "$state"; then
+      grep -qxF -- "$name" "$state/pkg-users" 2>/dev/null || echo "$name" >>"$state/pkg-users"
+    fi
+  done
+}
+
+# Download a file and check its sha256 against a pinned value. Takes the URL,
+# the sha256 and the destination; a destination that already matches is kept.
+fetch_pinned() {
+  local url=$1 sha=$2 dest=$3
+  if [ -f "$dest" ] && [ "$(sha256_of "$dest")" = "$sha" ]; then
+    return 0
+  fi
+  install -d -m 0750 -o root -g root "$(dirname "$dest")"
+  curl -fsSL --retry 3 --max-time 600 -o "$dest.part" "$url" || die "could not download $url."
+  if [ "$(sha256_of "$dest.part")" != "$sha" ]; then
+    rm -f "$dest.part"
+    die "the download of $url does not match its pinned checksum."
+  fi
+  mv "$dest.part" "$dest"
+}
+
+# Wait until a service answers on url, up to a minute. One that crashed (or
+# keeps restarting) is reported at once, with its last log lines.
+wait_http() {
+  local url=$1 unit=$2 i restarts
+  for i in $(seq 1 30); do
+    curl -fsS -o /dev/null --max-time 5 "$url" 2>/dev/null && return 0
+    restarts=$(systemctl show -p NRestarts --value "$unit" 2>/dev/null || echo 0)
+    if systemctl is-failed --quiet "$unit" || [ "${restarts:-0}" -gt 0 ]; then
+      journalctl -u "$unit" -n 15 --no-pager -o cat >&2 || true
+      die "$unit stopped instead of serving $url. Its last log lines are above."
+    fi
+    sleep 2
+  done
+  journalctl -u "$unit" -n 15 --no-pager -o cat >&2 || true
+  die "$unit did not answer on $url within a minute. Its last log lines are above."
+}
+
+# Create a system user for a service, once, noting that the module made it.
+# Takes the component's state directory and the user name.
+system_user_noted() {
+  local state=$1 name=$2
+  install -d -m 0700 -o root -g root "$state"
+  if ! id -u "$name" >/dev/null 2>&1; then
+    useradd --system --no-create-home --shell /usr/sbin/nologin "$name"
+    echo "$name" >>"$state/users"
+  elif claimed_elsewhere "$name" "$state"; then
+    grep -qxF -- "$name" "$state/users" 2>/dev/null || echo "$name" >>"$state/users"
+  fi
+}
+
+# Write a systemd unit (or any root file) from the staging directory and note
+# it for uninstall. Takes the component's state directory, the source and the
+# destination.
+unit_noted() {
+  local state=$1 src=$2 dest=$3
+  install_file "$src" "$dest" 0644 root root
+  install -d -m 0700 -o root -g root "$state"
+  grep -qxF "$dest" "$state/files" 2>/dev/null || echo "$dest" >>"$state/files"
+}
+
+# The address this machine is reached at from the others, for a service that
+# must not listen on every interface: the one with the default route.
+routable_address() {
+  ip -o route get 1.1.1.1 2>/dev/null | sed -n 's/.* src \([^ ]*\).*/\1/p' | head -n1
+}
+
+# Where a daemon reads slurm.conf: SLURM_CONF in its unit or its environment
+# files, else the usual places.
+slurm_conf_of() {
+  local unit=$1 conf="" file
+  conf=$(systemctl show -p Environment --value "$unit" | tr ' ' '\n' | sed -n 's/^SLURM_CONF=//p' | tail -n1)
+  if [ -z "$conf" ]; then
+    # Listed one per line as "/etc/default/slurmctld (ignore_errors=yes)".
+    for file in $(systemctl show -p EnvironmentFiles --value "$unit" | grep -oE '(^| )/[^ ]+' | tr -d ' '); do
+      [ -r "$file" ] || continue
+      conf=$(sed -n 's/^[[:space:]]*\(export[[:space:]]\+\)\?SLURM_CONF=["'\'']\?\([^"'\'' ]*\).*/\2/p' "$file" | tail -n1)
+      [ -n "$conf" ] && break
+    done
+  fi
+  if [ -z "$conf" ]; then
+    for file in /etc/slurm/slurm.conf /etc/slurm-llnl/slurm.conf /usr/local/etc/slurm.conf /opt/slurm/etc/slurm.conf; do
+      [ -f "$file" ] && { conf=$file; break; }
+    done
+  fi
+  echo "${conf:-/etc/slurm/slurm.conf}"
+}
+
+# A Slurm client command (squeue, scontrol): on PATH, or where Slurm builds
+# put it (/usr/local/bin is the Juju charms' wrapper, /opt/slurm/bin
+# slurm-factory's). Empty when there is none.
+slurm_command() {
+  local name=$1 dir
+  command -v "$name" 2>/dev/null && return 0
+  for dir in /usr/local/bin /usr/bin /opt/slurm/bin; do
+    [ -x "$dir/$name" ] && { echo "$dir/$name"; return 0; }
+  done
+  return 0
+}
+
+# Vector, pinned and checked, under /opt/vector. Takes the file the component
+# notes its paths in.
+install_vector() {
+  local files=$1 tarball="$STAGING_DIR/vector-$VECTOR_VERSION.tar.gz"
+  fetch_pinned "$VECTOR_URL" "$VECTOR_SHA256" "$tarball"
+  if [ ! -x /opt/vector/bin/vector ] || [ "$(cat /opt/vector/.version 2>/dev/null)" != "$VECTOR_VERSION" ]; then
+    rm -rf /opt/vector.new
+    install -d -m 0755 /opt/vector.new
+    tar -xzf "$tarball" -C /opt/vector.new --strip-components=2
+    echo "$VECTOR_VERSION" >/opt/vector.new/.version
+    rm -rf /opt/vector
+    mv /opt/vector.new /opt/vector
+    mark_changed
+  fi
+  local p
+  for p in /opt/vector "$tarball"; do
+    grep -qxF "$p" "$files" 2>/dev/null || echo "$p" >>"$files"
+  done
+}

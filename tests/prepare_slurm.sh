@@ -10,7 +10,7 @@ export DEBIAN_FRONTEND=noninteractive
 
 apt-get -o DPkg::Lock::Timeout=600 update -qq
 apt-get -o DPkg::Lock::Timeout=600 install -y -qq \
-  slurmctld slurmdbd slurmrestd slurm-client slurm-wlm-jwt-plugin munge mariadb-server >/dev/null
+  slurmctld slurmdbd slurmrestd slurm-client slurm-wlm-jwt-plugin slurm-wlm-influxdb-plugin munge mariadb-server >/dev/null
 
 host=$(hostname -s)
 install -d -m 0755 -o slurm -g slurm /var/spool/slurmctld /var/log/slurm
@@ -84,17 +84,45 @@ systemctl restart slurmrestd
 # The stub CDN and realm key endpoint.
 install -d -m 0755 /var/lib/stub-cdn
 install -m 0755 "$(dirname "$0")/stub_cdn.py" /usr/local/bin/stub_cdn.py
+# Its https side (port 8443, the realm's keys for Grafana on the monitoring
+# machine too), with a certificate this machine trusts; the proof makes the
+# monitoring machine trust it as well.
+# Its names: 127.0.0.1, every address of the machine, and the name the proof
+# reaches it by ($1), which the module's oidc_base_url uses.
+name=${1:-}
+covers() {
+  [ -z "$name" ] && return 0
+  if [[ $name =~ ^[0-9.]+$|: ]]; then
+    openssl x509 -in /var/lib/stub-cdn/tls.crt -noout -checkip "$name" | grep -q 'does match'
+  else
+    openssl x509 -in /var/lib/stub-cdn/tls.crt -noout -checkhost "$name" | grep -q 'does match'
+  fi
+}
+if [ ! -s /var/lib/stub-cdn/tls.crt ] || ! covers; then
+  san="IP:127.0.0.1"
+  for a in $(hostname -I); do san="$san,IP:$a"; done
+  if [ -n "$name" ]; then
+    if [[ $name =~ ^[0-9.]+$|: ]]; then san="$san,IP:$name"; else san="$san,DNS:$name"; fi
+  fi
+  openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 30 \
+    -subj /CN=stub-cdn -addext "subjectAltName=$san" \
+    -keyout /var/lib/stub-cdn/tls.key -out /var/lib/stub-cdn/tls.crt 2>/dev/null
+  install -m 0644 /var/lib/stub-cdn/tls.crt /usr/local/share/ca-certificates/stub-cdn.crt
+  update-ca-certificates >/dev/null
+fi
 cat >/etc/systemd/system/stub-cdn.service <<'UNIT'
 [Unit]
 Description=Stub Vantage artifact CDN
 [Service]
-ExecStart=/usr/bin/python3 /usr/local/bin/stub_cdn.py 8099
+ExecStart=/usr/bin/python3 /usr/local/bin/stub_cdn.py 8099 8443 /var/lib/stub-cdn/tls.crt /var/lib/stub-cdn/tls.key
 Restart=always
 [Install]
 WantedBy=multi-user.target
 UNIT
 systemctl daemon-reload
-systemctl enable --now stub-cdn.service
+# restart: a rerun picks up a changed unit, script or certificate.
+systemctl enable stub-cdn.service
+systemctl restart stub-cdn.service
 
 # What the node looked like before the module, for the proof to compare with
 # after terraform destroy.

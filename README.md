@@ -14,6 +14,14 @@ And, when you turn them on:
 
 With all three on, one `terraform apply` takes a Slurm cluster to Connected in Vantage with its Slurm API usable from Vantage.
 
+And on the cluster's other machines (`cluster_hosts`), what the Juju bundle gives a cluster:
+
+- **SSSD on every machine** (`install_sssd`), the controller included, which Slurm needs to build a job's credential.
+- **Monitoring** (`install_observability`): a monitoring machine of its own with Prometheus and Grafana as the `vantage-observability` charm sets them up (the Slurm dashboards, users signed in with their Vantage token, served at `/grafana` through the tunnel, the Grafana team sync and the metering push), and the exporters on each machine. See [Monitoring](#monitoring).
+- **Job logs** (`collect_job_logs`): every job's output, through Slurm 26.11's own relay, in Loki and in Grafana, for the Grafana admins. See [Job logs](#job-logs).
+- **Job profiling** (`job_profiling`): per-task series of every job in InfluxDB, with the Job Profiling dashboard.
+- **Shared storage** (`install_shared_storage`): `/home` and `/vref-work` over NFS, as the bundle's NFS units share them. See [Shared storage](#shared-storage).
+
 `terraform destroy` removes what the module installed and puts back what it changed. See [Removing](#removing).
 
 This module replaces the old `vantage-agent` and `jobbergate-agent` install (snap or PyPI), which is retired. See [Upgrading from 1.x](#upgrading-from-1x).
@@ -22,9 +30,9 @@ Terraform is the optional way to provision these components. The Ansible role [`
 
 ## What this module does not do
 
-It does not install Slurm, MariaDB or InfluxDB. The node must already run Slurm with slurmrestd and a JWT signing key at `/etc/slurm/jwt_hs256.key`, as the Vantage image does. The install scripts check this first and stop with a clear message when something is missing.
+It does not install Slurm or MariaDB. The node must already run Slurm with slurmrestd and a JWT signing key at `/etc/slurm/jwt_hs256.key`, as the Vantage image does. The install scripts check this first and stop with a clear message when something is missing.
 
-It changes Slurm's configuration only with `configure_slurm_jwt`, and then only its token settings (see [Slurm and Vantage tokens](#slurm-and-vantage-tokens)). Without it, or the same done another way (the Vantage image, or the `vantage-slurmctld` charm's `vantage-oidc` relation), the tunnel and the auth proxy run, but Slurm answers every Vantage request with HTTP 511.
+It changes Slurm's configuration only with `configure_slurm_jwt` (its token settings, see [Slurm and Vantage tokens](#slurm-and-vantage-tokens)) and `install_observability` (the settings in [Monitoring](#monitoring)). Without it, or the same done another way (the Vantage image, or the `vantage-slurmctld` charm's `vantage-oidc` relation), the tunnel and the auth proxy run, but Slurm answers every Vantage request with HTTP 511.
 
 ## Requirements
 
@@ -34,6 +42,7 @@ It changes Slurm's configuration only with `configure_slurm_jwt`, and then only 
 - `curl`, `python3` and `systemd` on the node (a stock Ubuntu 26.04 server has them).
 - A Vantage cluster and its Keycloak client credentials. The client ID is the cluster ID.
 - Outbound HTTPS from the node to the artifact CDN, the Keycloak realm, the Vantage API and vref-api. With `install_tunnel`, outbound access to the Vantage tunnel service (UDP for QUIC, or TCP 443). With `install_sssd`, access to the Ubuntu archive and to your LDAP server (`ldap_url`).
+- With `install_observability`, `install_sssd` on other machines or `install_shared_storage`: the same SSH access and platform on each machine in `cluster_hosts`, `monitoring_host` and `nfs_server_host`, each reachable from the others at the address you give, and outbound HTTPS from the monitoring machine to GitHub (Prometheus, Loki, Vector), `apt.grafana.com` and `repos.influxdata.com`.
 - A Slurm whose `slurm` user (`slurm_user`, the user slurmctld runs as) sees every user's jobs, which it does unless that variable names another user. vref-agent reads jobs as that user.
 
 ## Usage
@@ -68,6 +77,22 @@ module "vantage_agents" {
   # slurm_jwt_hosts   = ["10.0.0.2"] # where slurmctld and slurmdbd run, when not on host
   install_sssd = true
 }
+```
+
+To bring the whole cluster to what the Juju bundle gives it, add its machines and the monitoring machine:
+
+```hcl
+  cluster_hosts = {
+    slurmctld = ["10.0.0.2"]
+    slurmdbd  = ["10.0.0.3"]
+    slurmd    = ["10.0.0.10", "10.0.0.11"]
+    login     = ["10.0.0.5"] # host, too, to get SSSD, the exporter and the mounts
+  }
+  install_observability  = true
+  monitoring_host        = "10.0.0.9"
+  collect_job_logs       = true # Slurm 26.11 or newer
+  job_profiling          = true
+  install_shared_storage = true # NFS from monitoring_host unless nfs_server_host is set
 ```
 
 ## Versions
@@ -211,11 +236,71 @@ On a Juju cluster this works with the charms: the charms write `slurm.conf` only
 
 Destroy takes back exactly what was added (other changes since are kept), removes the key file the module made (unless Slurm still names it), restarts the daemons and removes the timer.
 
+## The cluster's other machines
+
+`cluster_hosts` lists the cluster's machines by role (`slurmctld`, `slurmdbd`, `slurmd`, `login`, `slurmrestd`). The module reaches each one like `host`, with the same SSH user and key, and installs on it what its role needs. Give each by an address the others reach it at: Prometheus scrapes it, the NFS server exports to it and the compute nodes send their job logs from it. The addresses name Terraform resources, so they must be known at plan time.
+
+`host` is not compared with them (it may come from another resource): list it in `cluster_hosts` too, under its role (`login` or `slurmrestd`, usually), for it to get SSSD, the exporter and the mounts. Without `cluster_hosts`, `install_sssd` installs SSSD on `host` alone, as before.
+
+What goes where:
+
+| Piece | Machines |
+|---|---|
+| SSSD (`install_sssd`) | every machine in `cluster_hosts` |
+| Node exporter (`:9100`) | every machine, and the monitoring and NFS machines |
+| Per-job exporter (`:9798`) | `slurmd` |
+| Allocation exporter (`:9799`) | the first `slurmctld` |
+| Slurm settings | each `slurmctld` |
+| Job log collector | `slurmd`, with `collect_job_logs` |
+| `/home` over NFS | `slurmctld`, `slurmd`, `login` |
+| `/vref-work` over NFS | `slurmd`, `login` |
+
+They are set up in three phases: the servers (the monitoring machine and the NFS server), then each machine's pieces, then the Slurm settings, so that Slurm points only at what is already running. The presence agent still comes last.
+
+## Monitoring
+
+With `install_observability = true` and a `monitoring_host`, the module sets up the monitoring machine as the `vantage-observability` charm does:
+
+- **Prometheus** 2.53.5 on `127.0.0.1:9090`, scraping slurmctld's own metrics (`:6817/metrics/{jobs,nodes,partitions,scheduler,jobs-users-accts}`), the node, per-job and allocation exporters, every `scrape_interval`, kept `metrics_retention_days`. With `metering` (on by default), it sends the billed Slurm usage series to `https://apis.<env>/metering/v1/write` as the cluster's client, which must hold `metering:slurm-usage:upsert`.
+- **Grafana** (`grafana_version`, from `apt.grafana.com`) on the machine's address, port 3000, with the Slurm dashboards in the Administrator folder. Users sign in with their Vantage token, which Grafana checks itself against the realm's keys: `grafana:admin`, `grafana:write` and `grafana:read` on the cluster's client make a user a server admin, an Editor or a Viewer, and no grant means no access. The login form is off. The built-in `admin` gets a random password, kept in `/var/lib/terraform-vantage-agents/monitoring/grafana-admin-password` (root only), for the module's own timers. The module's Grafana settings are in `/etc/grafana/vantage-agents.env` and `/etc/grafana/vantage-agents-orgs.env`, which a drop-in adds to `grafana-server.service`; `/etc/default/grafana-server` stays the package's. A Grafana the monitoring machine already has is used as it is: the module adds no repository or pin, changes neither its version nor its admin password (it uses `admin`/`admin` if that works, or the password you put in `grafana-admin-password`), and destroy takes back its data sources and the logs organization; the teams and folders the team sync made stay. When the machine already has an `apt.grafana.com` source, the module uses it instead of adding its own.
+- **The tunnel route**: with `install_tunnel`, the auth proxy serves Grafana at `/grafana`, as the charm publishes it.
+- **The Grafana team sync** (`grafana_teams_sync`, on by default): every minute, each of the cluster's Vantage teams becomes a Grafana team with its members and a folder of Slurm dashboards, and the Administrator folder is kept to admins. `grafana_owner_team` names the team whose folder holds the cluster-wide boards.
+
+On each `slurmctld` machine it sets `MetricsType=metrics/openmetrics` in `slurm.conf`, restarts slurmctld and runs `scontrol reconfigure`. Like the token settings, a key the site already set to something else stops the apply instead of being taken over, and destroy puts back what was there.
+
+With `job_profiling`, the monitoring machine also runs **InfluxDB** 1.12 (port 8086, authentication on), with a `vantage_profiling` database kept `job_profiling_retention_days`, a write-only user for Slurm and a read-only one for Grafana. The module sets `AcctGatherProfileType=acct_gather_profile/influxdb` in `slurm.conf` and the `ProfileInfluxDB*` keys in `acct_gather.conf` (`0600`, owned by `SlurmUser`), which slurmctld hands to configless nodes. The Job Profiling dashboard shows it.
+
+The passwords that two machines must share (Slurm's for InfluxDB, the job log receiver's) are derived from `client_secret`, so they change when it is rotated and the next apply sets them everywhere. InfluxDB's own admin, like Grafana's, has a random password kept on the monitoring machine.
+
+## Job logs
+
+With `collect_job_logs = true` (Slurm 26.11 or newer), every job's output goes to Loki on the monitoring machine:
+
+1. Slurm's relay plugin (`RelayIOPlugin=relay_io/uds_json`, `RelayIODefaultEnabled=yes`) sends each line of a job's output and each job and step start and end, as JSON, to a socket on its compute node (`/run/vantage-relay-io/relay-io.sock`). The job's output files are written as before.
+2. A collector on each `slurmd` machine (Vector, as root with no capabilities, as Slurm requires of the socket's owner) forwards them to a receiver on the monitoring machine (port 9880, basic auth), buffering on disk while it is away.
+3. The receiver writes them to Loki (`127.0.0.1:3100`, kept `job_log_retention_days`), labelled `cluster`, `node`, `slurm_component` (`job` for output, `job_event` for starts and ends) and `slurm_stream`, with `slurm_job_id`, `slurm_user`, `slurm_step`, `slurm_task` and, on job events, `slurm_partition` and `slurm_account` as structured metadata.
+
+Job output is every user's, so it is for Grafana admins only. Grafana cannot keep a data source from some members of an organization, so the Loki data source and the Slurm Job Logs dashboard live in an organization of their own, **Slurm job logs**, whose members are kept, every minute, to exactly the Grafana server admins. Each sign-in does the same: Grafana maps `grafana:admin` to both organizations and the other roles to the main one only. An admin switches to it from the organization menu.
+
+Things to know:
+
+- While Slurm relays a job's output it writes the output files as root, so disk quotas and `ulimit -f` do not apply to them.
+- Slurm drops records when the collector cannot keep up; the module raises the node's datagram queue to 512.
+- `SerializerPlugins` must include `serializer/json`, or leave it unset. The apply checks both this and the Slurm version.
+
+## Shared storage
+
+With `install_shared_storage = true`, `nfs_server_host` (by default `monitoring_host`) exports `<nfs_export_root>/home` and `<nfs_export_root>/vref-work` to the cluster's machines, and they mount them as the bundle does: `/home` (with `no_root_squash`, so a user's home can be made at first login) on `slurmctld`, `slurmd` and `login`, and `vref_work_root` on `slurmd` and `login`. vref runs each submission in `<vref_work_root>/<client_id>/<submission>`; the module makes the cluster's directory `1777`.
+
+A `/home` over NFS hides the machine's own: `ssh_user`'s `authorized_keys`, which the module itself logs in with, would be gone. So before it mounts `/home`, the module copies each local user's keys to `/etc/ssh/authorized_keys/<user>` and has sshd read them from there too. A machine that already mounts something at `/home` or `vref_work_root` stops the apply.
+
+Destroy unmounts, removes the mount lines and the key copies, and stops exporting. The data stays on the NFS server.
+
 ## How it works
 
 Each component is one `terraform_data` resource. It uploads a private staging directory to the node (settings, a template or two, and an install script), runs the script as root, and the script deletes the directory when it ends, so the secrets in it do not stay behind. The script gets a Keycloak token with the cluster's credentials, downloads the binary and its `.sha256` file from the artifact CDN, checks the checksum, and, when `/usr/bin` holds a different build, runs the binary's own `systemd-setup` command, which creates the service user, directories and unit. It then writes the root-only (`0600`) settings file and starts the service.
 
-The resources run in order: reconciler, vref-agent, SSSD, tunnel, Slurm's token settings, presence agent. A resource runs again only when its inputs change: a version, a setting, or the module's own scripts. A second `terraform apply` changes nothing. The scripts are idempotent too, so `terraform apply -replace=...` is safe.
+The resources run in order: reconciler and vref-agent, the servers (monitoring, NFS), each machine's pieces (SSSD among them), the tunnel, Slurm's settings, presence agent. The pieces on the cluster's other machines go up as one file each (`templates/pack.sh.tftpl`: the component's files and its script), run the same way. A resource runs again only when its inputs change: a version, a setting, or the module's own scripts. A second `terraform apply` changes nothing. The scripts are idempotent too, so `terraform apply -replace=...` is safe.
 
 The module records what it installed, one line per binary (name, requested version, sha256), in `/etc/vantage/artifacts.lock`, the same file and format `v8x` and the Ansible roles write. It keeps its own notes for removal under `/var/lib/terraform-vantage-agents`.
 
@@ -230,13 +315,16 @@ Each component also has an uninstall resource, which does nothing until it is de
 A destroy removes, in this order:
 
 1. The presence agent, so the cluster shows as disconnected first.
-2. Slurm's token settings (`configure_slurm_jwt`), on each machine: see [Slurm and Vantage tokens](#slurm-and-vantage-tokens).
+2. Slurm's token settings (`configure_slurm_jwt`), on each machine: see [Slurm and Vantage tokens](#slurm-and-vantage-tokens). With `install_observability`, the monitoring settings in `slurm.conf` and `acct_gather.conf` too, so Slurm stops sending to what goes next.
 3. The tunnel: the tunnel client, then the auth proxy, its drop-in and the CA watch.
-4. SSSD: the SSH drop-in goes (sshd is reloaded), `mkhomedir` is turned off if the module turned it on, `sssd.conf` goes (or the node's own is put back), the packages the module installed and the dependencies only they needed are purged, a `sssd` the node had before is left enabled or disabled as it was, and `nsswitch.conf` is put back as the module found it.
-5. vref-agent, and then the reconciler: their units, binaries, users and groups, settings, state, logs, key copies, lock lines and the reconciler's drop-in. vref-agent's slurmctld hook in `/usr/libexec/vref-agent` stays while the Slurm configuration names it.
-6. The shared pieces: the key sync unit once no agent holds a key copy, the download cache, and `/etc/vantage/artifacts.lock` and `/etc/vantage` only when nothing else is left in them.
+4. Each machine's pieces: the job log collectors, the exporters, the NFS mounts (unmounted, the key copies removed once sshd reads keys from home again; a mount still in use is detached and lets go when its last user does), and SSSD. SSSD's removal, on each machine: the SSH drop-in goes (sshd is reloaded), `mkhomedir` is turned off if the module turned it on, `sssd.conf` goes (or the node's own is put back), the packages the module installed and the dependencies only they needed are purged, a `sssd` the node had before is left enabled or disabled as it was, and `nsswitch.conf` is put back as the module found it.
+5. The servers: the monitoring machine (Prometheus, Grafana, Loki, the receiver and InfluxDB, with their data, users and packages, when the module installed them) and the NFS server's exports (the data stays).
+6. vref-agent, and then the reconciler: their units, binaries, users and groups, settings, state, logs, key copies, lock lines and the reconciler's drop-in. vref-agent's slurmctld hook in `/usr/libexec/vref-agent` stays while the Slurm configuration names it.
+7. The shared pieces: the key sync unit once no agent holds a key copy, the download cache, and `/etc/vantage/artifacts.lock` and `/etc/vantage` only when nothing else is left in them.
 
 A binary the node already had from the Vantage image (the module notes this before its first install: the image ships unit files for it, or `/opt/vantage`) keeps its binary, user, units and data. The module's settings go, the settings files it replaced (the image's or v8x's) come back from the copies it kept, and the image's units are enabled or disabled as they were before the module.
+
+The system users that packages' own scripts created during an install (`grafana`, `influxdb`, `prometheus`, `statd`, `_rpc`, and so on: Debian never removes them) go with the packages, unless another component of the module still uses them; the last one removed takes them.
 
 When a step fails (the dpkg lock is held for more than ten minutes, a user cannot be removed, and so on), the uninstall goes on with the others, then fails. Terraform keeps that uninstall resource and the module keeps its notes, so the next `terraform destroy` tries again.
 
@@ -267,7 +355,9 @@ This is a breaking change. The `vantage-agent` and `jobbergate-agent` installs a
 
 ## Testing
 
-`just lint` runs `terraform fmt`, `terraform validate`, `shellcheck` and the checks of the Slurm settings helper (`tests/test_slurm_jwt.py`: shared directories, another issuer's keys, a failure half way, symlinks, includes).
+`just lint` runs `terraform fmt`, `terraform validate`, `shellcheck` and the checks of the Slurm settings helpers (`tests/test_slurm_jwt.py`: shared directories, another issuer's keys, a failure half way, symlinks, includes; `tests/test_slurm_settings.py`: a site's own choice refused, a feature turned off, destroy back to the bytes).
+
+`just prove-observability <user> <node> <monitor> <port> <key>` applies the cluster pieces to two throwaway Ubuntu 26.04 VMs: a Slurm machine (Ubuntu's Slurm) and a monitoring machine. It checks Prometheus scrapes slurmctld and the exporters, Grafana serves the dashboards and InfluxDB, the job logs organization holds the Loki data source, a Vantage token signed with the stub realm's keys signs an admin in to both organizations and a viewer to the main one only, relay records sent to the node's socket reach Loki, the NFS mounts work and SSH still logs in, that collect_job_logs is refused on a Slurm without relay_io, then turns job logs off, checks a second plan is empty, destroys and checks both machines are clean.
 
 `just prove-slurm-jwt <user> <host> <port> <key>` proves `configure_slurm_jwt` on a real Slurm: it installs slurmctld, slurmdbd and slurmrestd from the Ubuntu archive on a throwaway Ubuntu 26.04 VM, signs a Keycloak-shaped token with a stand-in realm key, and checks it four ways (slurmctld, slurmdbd, and slurmrestd's `/slurm` and `/slurmdb` as the auth proxy calls them): refused before the apply (511 and 502), taken after it, a forged one never taken, a key the realm adds taken after the hourly refresh, and after destroy refused again with Slurm's files as they were, byte for byte.
  `just test <user> <host> <port> <key>` prepares a throwaway Ubuntu 26.04 VM with a stub token endpoint and artifact server, applies the module to it with every component on, checks that a second plan is empty and checks the result on the node, then destroys it and checks the node is back as it was. The VM needs the Ubuntu archive for SSSD. It proves the module's logic only. It does not prove the real binaries, the real `systemd-setup`, or that a cluster shows up in Vantage; for that, apply the module to a host from the Vantage image with a real cluster.

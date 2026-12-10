@@ -55,10 +55,12 @@ done
 if [ -n "$missing" ]; then
   say "installing$missing"
   export DEBIAN_FRONTEND=noninteractive
+  install_notes_before "$SSSD_STATE"
   # shellcheck disable=SC2086 # one word per option and package
   apt-get $APT_WAIT update -qq
   # shellcheck disable=SC2086
   apt-get $APT_WAIT install -y -qq $missing
+  install_notes_after "$SSSD_STATE"
 fi
 
 # ---- NSS -------------------------------------------------------------------------
