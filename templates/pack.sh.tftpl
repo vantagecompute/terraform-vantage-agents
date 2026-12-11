@@ -1,0 +1,18 @@
+#!/bin/bash
+# Managed by Terraform (module terraform-vantage-agents). One component's files,
+# unpacked next to this script, then its install script run as root. The
+# install script removes the whole directory when it ends (lib.sh).
+set -euo pipefail
+umask 077
+here=$(cd "$(dirname "$0")" && pwd)
+unpack() {
+  mkdir -p "$here/$(dirname "$1")"
+  base64 -d >"$here/$1"
+}
+%{ for name, data in files ~}
+unpack '${name}' <<'VANTAGE_AGENTS_B64'
+${data}
+VANTAGE_AGENTS_B64
+%{ endfor ~}
+rm -f "$0"
+exec bash "$here/${script}"

@@ -23,3 +23,7 @@ terraform.rc
 
 # Written by just test
 tests/old-build.log
+__pycache__/
+
+# Written by just prove-observability
+tests/observability/*.log
