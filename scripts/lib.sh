@@ -445,19 +445,25 @@ fetch_pinned() {
 
 # Wait until a service answers on url, up to a minute. One that crashed (or
 # keeps restarting) is reported at once, with its last log lines.
+# Waits for a unit to answer on url, for up to $3 seconds (300 by default).
+# A unit that fails or restarts ends the wait at once, so the limit only
+# matters while it is still starting: Grafana's first start migrates its
+# database, which takes minutes on a small or busy machine.
 wait_http() {
-  local url=$1 unit=$2 i restarts
-  for i in $(seq 1 30); do
+  local url=$1 unit=$2 limit=${3:-300} start restarts
+  start=$SECONDS
+  while :; do
     curl -fsS -o /dev/null --max-time 5 "$url" 2>/dev/null && return 0
     restarts=$(systemctl show -p NRestarts --value "$unit" 2>/dev/null || echo 0)
     if systemctl is-failed --quiet "$unit" || [ "${restarts:-0}" -gt 0 ]; then
       journalctl -u "$unit" -n 15 --no-pager -o cat >&2 || true
       die "$unit stopped instead of serving $url. Its last log lines are above."
     fi
+    [ $((SECONDS - start)) -lt "$limit" ] || break
     sleep 2
   done
   journalctl -u "$unit" -n 15 --no-pager -o cat >&2 || true
-  die "$unit did not answer on $url within a minute. Its last log lines are above."
+  die "$unit did not answer on $url within $limit seconds. Its last log lines are above."
 }
 
 # Create a system user for a service, once, noting that the module made it.

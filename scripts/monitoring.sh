@@ -189,9 +189,12 @@ as_user() {
 }
 
 # InfluxDB answers a statement that fails with 200 and an "error" in the body.
+# influx_query QUERY [quiet]: quiet leaves out curl's error, for a probe
+# whose failure is expected.
 influx_query() {
-  local out
-  out=$(printf '%s' "$1" | curl -fsS -XPOST http://127.0.0.1:8086/query -K "$(as_user admin "$INFLUX_ADMIN_PASSWORD")" --data-urlencode q@-) || return 1
+  local out show=-S
+  [ "${2:-}" = quiet ] && show=
+  out=$(printf '%s' "$1" | curl -fs $show -XPOST http://127.0.0.1:8086/query -K "$(as_user admin "$INFLUX_ADMIN_PASSWORD")" --data-urlencode q@-) || return 1
   ! grep -q '"error"' <<<"$out"
 }
 
@@ -227,7 +230,8 @@ setup_influxdb() {
     (umask 077 && python3 -I -c 'import secrets; print(secrets.token_hex(24))' >"$STATE/influx-admin-password")
   fi
   INFLUX_ADMIN_PASSWORD=$(cat "$STATE/influx-admin-password")
-  if ! influx_query "SHOW DATABASES"; then
+  # A fresh InfluxDB has no admin yet, and refuses this with a 403.
+  if ! influx_query "SHOW DATABASES" quiet; then
     printf "CREATE USER admin WITH PASSWORD '%s' WITH ALL PRIVILEGES" "$INFLUX_ADMIN_PASSWORD" \
       | curl -fsS -XPOST http://127.0.0.1:8086/query --data-urlencode q@- >/dev/null || true
     influx_query "SHOW DATABASES" || die "InfluxDB already has an admin this module does not know the password of."
