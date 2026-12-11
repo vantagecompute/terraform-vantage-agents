@@ -74,29 +74,46 @@ on "$node" 'findmnt -n -o FSTYPE /home | grep -qx nfs4 && test -r /etc/ssh/autho
 on "$node" "stat -c '%a' /vref-work/proof-f007be17-2786-4577-aa91-c3836447feea" | grep -qx 1777 || fail "the cluster's vref directory is not 1777"
 on "$node" 'touch /vref-work/proof-f007be17-2786-4577-aa91-c3836447feea/x && rm /vref-work/proof-f007be17-2786-4577-aa91-c3836447feea/x'
 
-step "job log pipeline: relay records sent to the node's socket reach Loki"
+step "job log pipeline: relay records sent to the node's socket reach Loki, one tenant per user"
+# Slurm puts the job's user in every record (from its credential); the last
+# job has none, as a record from a misconfigured node might.
 on "$node" 'sudo python3 -I -' <<'PY'
 import json, socket, time
 now = time.time_ns()
-base = {"cluster": "proof", "node": socket.gethostname(), "job_id": 4242, "sluid": "sPROOF"}
-recs = [
-    {"v": 1, "type": "job_start", "time": now - 2000, "slurm": {**base, "restart_count": 0, "partition": "debug", "account": "proof"}},
-    {"v": 1, "type": "log", "time": now - 1000, "slurm": {**base, "user_name": "alice", "step_id": "batch", "task_id_global": 0, "task_id_local": 0}, "stream": "stdout", "body": "proof line from job 4242"},
-    {"v": 1, "type": "job_end", "time": now, "slurm": {**base, "restart_count": 0, "partition": "debug", "account": "proof"}},
-]
 s = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
-for r in recs:
-    s.sendto(json.dumps(r).encode(), "/run/vantage-relay-io/relay-io.sock")
+for job, user, at in ((4242, "alice", 3000), (4343, "bob", 2000), (4444, None, 1000)):
+    base = {"cluster": "proof", "node": socket.gethostname(), "job_id": job, "sluid": f"sPROOF{job}"}
+    if user:
+        base["user_name"] = user
+    recs = [
+        {"v": 1, "type": "job_start", "time": now - at - 200, "slurm": {**base, "restart_count": 0, "partition": "debug", "account": "proof"}},
+        {"v": 1, "type": "log", "time": now - at - 100, "slurm": {**base, "step_id": "batch", "task_id_global": 0, "task_id_local": 0}, "stream": "stdout", "body": f"proof line from job {job}"},
+        {"v": 1, "type": "job_end", "time": now - at, "slurm": {**base, "restart_count": 0, "partition": "debug", "account": "proof"}},
+    ]
+    for r in recs:
+        s.sendto(json.dumps(r).encode(), "/run/vantage-relay-io/relay-io.sock")
 PY
+# loki TENANTS: the job lines Loki holds for those tenants, read on the monitoring machine.
+loki() {
+  on "$mon" "curl -fsS -G -H 'X-Scope-OrgID: $1' http://127.0.0.1:3100/loki/api/v1/query_range --data-urlencode 'query={service_name=\"slurm-jobs\"}' --data-urlencode start=\$(( \$(date +%s) - 900 ))000000000"
+}
 found=""
 for _ in $(seq 1 20); do
-  found=$(on "$mon" "curl -fsS -G http://127.0.0.1:3100/loki/api/v1/query_range --data-urlencode 'query={service_name=\"slurm-jobs\"} | slurm_job_id=\"4242\"' --data-urlencode start=\$(( \$(date +%s) - 900 ))000000000" || true)
-  grep -q 'proof line from job 4242' <<<"$found" && grep -q 'job_end' <<<"$found" && break
+  found=$(loki 'slurm-alice|slurm-bob|slurm-_unattributed' || true)
+  for j in 4242 4343 4444; do grep -q "proof line from job $j" <<<"$found" || continue 2; done
+  grep -q 'job_end' <<<"$found" && break
   sleep 3
 done
-grep -q 'proof line from job 4242' <<<"$found" || fail "the job's line is not in Loki"
-grep -q '"slurm_user":"alice"' <<<"$found" || fail "the line has no slurm_user"
-echo "in Loki, with its metadata"
+for j in 4242 4343 4444; do grep -q "proof line from job $j" <<<"$found" || fail "job $j's line is not in Loki"; done
+grep -q '"slurm_user":"alice"' <<<"$found" || fail "the lines have no slurm_user"
+found=$(loki slurm-alice)
+grep -q 'proof line from job 4242' <<<"$found" || fail "alice's tenant does not hold her job"
+grep -q 'job_end' <<<"$found" || fail "alice's tenant does not hold her job's events"
+grep -q 'job 4343\|job 4444' <<<"$found" && fail "alice's tenant holds another user's job"
+grep -q 'proof line from job 4444' <<<"$(loki slurm-_unattributed)" || fail "the job without a user is not in slurm-_unattributed"
+on "$mon" 'sudo ls /var/lib/vantage-log-tenants' | LC_ALL=C sort | tr '\n' ' ' | grep -qx 'slurm-_unattributed slurm-alice slurm-bob ' || fail "the tenant list is not slurm-alice, slurm-bob and slurm-_unattributed"
+on "$mon" 'sudo grep -rqv "^[A-Za-z0-9_.-]*$" /var/lib/vantage-log-tenants' && fail "the tenant list holds more than the names"
+echo "in Loki, each user's in their own tenant, with its metadata"
 
 step "the receiver refuses a push without the password"
 code=$(on "$mon" "curl -s -o /dev/null -w '%{http_code}' -XPOST -d '{}' http://\$(ip -o route get 1.1.1.1 | sed -n 's/.* src \([^ ]*\).*/\1/p'):9880/")
@@ -104,7 +121,7 @@ code=$(on "$mon" "curl -s -o /dev/null -w '%{http_code}' -XPOST -d '{}' http://\
 on "$mon" 'curl -fs -o /dev/null --max-time 3 http://127.0.0.1:3100/ready' || fail "Loki does not answer on the loopback"
 if on "$node" "curl -s -o /dev/null --max-time 3 http://$mon:3100/ready"; then fail "Loki answers from another machine"; fi
 
-step "Grafana: dashboards, data sources, the job logs organization"
+step "Grafana: dashboards and data sources, Loki through the gate"
 on "$mon" 'sudo bash -s' <<'CHECK'
 set -euo pipefail
 addr=$(ip -o route get 1.1.1.1 | sed -n 's/.* src \([^ ]*\).*/\1/p')
@@ -112,18 +129,33 @@ cfg=$(mktemp); printf 'user = "admin:%s"\n' "$(cat /var/lib/terraform-vantage-ag
 g() { curl -fsS -K "$cfg" "$@"; }
 curl -s -o /dev/null -w '%{http_code}\n' -u admin:admin "http://$addr:3000/api/user" | grep -qx 401 || { echo "admin/admin still works"; exit 1; }
 g "http://$addr:3000/api/search?folderUIDs=vantage-administrator" | python3 -c 'import json,sys; t=[d["title"] for d in json.load(sys.stdin)]; print(len(t), "dashboards"); assert len(t) >= 8, t'
-for ds in prometheus influxdb; do
+for ds in prometheus influxdb loki; do
   g "http://$addr:3000/api/datasources/uid/$ds/health" | grep -q '"status":"OK"' || { echo "$ds data source is not healthy"; exit 1; }
 done
-g "http://$addr:3000/api/datasources/uid/loki" -o /dev/null -w '%{http_code}\n' 2>/dev/null | grep -qx 200 && { echo "Loki is in the main organization"; exit 1; } || true
-org=$(g "http://$addr:3000/api/orgs/name/Slurm%20job%20logs" | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')
-g -H "X-Grafana-Org-Id: $org" "http://$addr:3000/api/datasources/uid/loki/health" | grep -q '"status":"OK"' || { echo "Loki is not healthy in the logs organization"; exit 1; }
-g -H "X-Grafana-Org-Id: $org" "http://$addr:3000/api/dashboards/uid/vantage-slurm-job-logs" -o /dev/null
+g "http://$addr:3000/api/datasources/uid/loki" | grep -q '"url":"http://127.0.0.1:3101"' || { echo "Loki is not read through the gate"; exit 1; }
+g "http://$addr:3000/api/dashboards/uid/vantage-slurm-job-logs" | python3 -c 'import json,sys; m=json.load(sys.stdin)["meta"]; assert m["folderUid"] in ("", None), m["folderUid"]' \
+  || { echo "the job logs dashboard is not in General"; exit 1; }
+code=$(curl -s -o /dev/null -w '%{http_code}' -K "$cfg" "http://$addr:3000/api/orgs/name/Slurm%20job%20logs")
+[ "$code" = 404 ] || { echo "a Slurm job logs organization exists (HTTP $code)"; exit 1; }
 rm -f "$cfg"
 echo "Grafana as expected"
 CHECK
 
-step "Grafana sign-in with a Vantage token: admins keep the logs organization"
+step "the gate: only a Grafana-signed user reads, and only Loki's read API"
+on "$mon" 'bash -s' <<'CHECK'
+set -euo pipefail
+code() { curl -s -o /dev/null -w '%{http_code}' "$@"; }
+gate=http://127.0.0.1:3101
+[ "$(code "$gate/loki/api/v1/labels")" = 403 ] || { echo "a read without a token passed"; exit 1; }
+forged='eyJhbGciOiJFUzI1NiIsImtpZCI6ImlkLWZvcmdlZCJ9.eyJyb2xlIjoiQWRtaW4ifQ.AAAA'
+[ "$(code -H "X-Grafana-Id: $forged" "$gate/loki/api/v1/labels")" = 403 ] || { echo "a forged token passed"; exit 1; }
+[ "$(code -H 'X-Scope-OrgID: alice' "$gate/loki/api/v1/labels")" = 403 ] || { echo "a tenant header alone passed"; exit 1; }
+[ "$(code -XPOST -H 'Content-Type: application/json' -d '{"streams":[]}' "$gate/loki/api/v1/push")" = 403 ] || { echo "a push passed"; exit 1; }
+[ "$(code "$gate/loki/api/v1/tail?query=%7Bx%3D%22y%22%7D")" = 403 ] || { echo "a tail passed"; exit 1; }
+echo "refused: no token, a forged one, a bare tenant header, push, tail"
+CHECK
+
+step "Grafana sign-in with a Vantage token: one organization, each user their own job logs"
 # Realm keys on the stub, and tokens signed with them, as Keycloak would.
 mapfile -t tokens < <(on "$node" "sudo python3 -I - https://$node:8443/realms/vantage proof-f007be17-2786-4577-aa91-c3836447feea" <<'PY'
 import base64, json, os, subprocess, sys, time
@@ -145,23 +177,55 @@ def token(user, roles):
     sig = subprocess.run(["openssl", "dgst", "-sha256", "-sign", key], input=f"{head}.{body}".encode(), check=True, capture_output=True).stdout
     return f"{head}.{body}.{b64(sig)}"
 print(token("proof-admin", ["grafana:admin"]))
-print(token("proof-viewer", ["grafana:read"]))
+print(token("alice", ["grafana:read"]))
+print(token("bob", ["grafana:write"]))
 print(token("proof-nobody", []))
 PY
 )
-[ "${#tokens[@]}" = 3 ] || fail "could not make the test tokens"
+[ "${#tokens[@]}" = 4 ] || fail "could not make the test tokens"
 orgs_of() { on "$node" "curl -fsS -H 'X-JWT-Assertion: $1' http://$mon:3000/api/user/orgs" | python3 -c 'import json, sys; print(",".join(sorted(o["name"] + ":" + o["role"] for o in json.load(sys.stdin))))'; }
 got=$(orgs_of "${tokens[0]}") || fail "the admin could not sign in"
-[ "$got" = "Main Org.:Admin,Slurm job logs:Admin" ] || fail "the admin's organizations: $got"
-# The timer adds admins too; a sign-in after it must not take them out again.
-on "$mon" 'sudo systemctl start vantage-grafana-log-org.service'
-got=$(orgs_of "${tokens[0]}") || fail "the admin could not sign in again"
-[ "$got" = "Main Org.:Admin,Slurm job logs:Admin" ] || fail "the admin's organizations after the sync: $got"
-got=$(orgs_of "${tokens[1]}") || fail "the viewer could not sign in"
-[ "$got" = "Main Org.:Viewer" ] || fail "the viewer's organizations: $got"
-code=$(on "$node" "curl -s -o /dev/null -w '%{http_code}' -H 'X-JWT-Assertion: ${tokens[2]}' http://$mon:3000/api/user/orgs")
+[ "$got" = "Main Org.:Admin" ] || fail "the admin's organizations: $got"
+got=$(orgs_of "${tokens[1]}") || fail "alice could not sign in"
+[ "$got" = "Main Org.:Viewer" ] || fail "alice's organizations: $got"
+got=$(orgs_of "${tokens[2]}") || fail "bob could not sign in"
+[ "$got" = "Main Org.:Editor" ] || fail "bob's organizations: $got"
+code=$(on "$node" "curl -s -o /dev/null -w '%{http_code}' -H 'X-JWT-Assertion: ${tokens[3]}' http://$mon:3000/api/user/orgs")
 [ "$code" = 401 ] || [ "$code" = 403 ] || fail "a token without a Grafana role got HTTP $code"
-echo "admin in both organizations, viewer in the main one, no role refused"
+# jobs_of TOKEN: the jobs whose lines the user reads through Grafana's Loki data source.
+jobs_of() {
+  on "$node" "curl -fsS -XPOST -H 'X-JWT-Assertion: $1' -H 'Content-Type: application/json' http://$mon:3000/api/ds/query -d @-" <<'Q' | python3 -c '
+import json, re, sys
+found = set()
+def walk(v):
+    if isinstance(v, str):
+        found.update(re.findall(r"proof line from job (\d+)", v))
+    elif isinstance(v, list):
+        for x in v: walk(x)
+    elif isinstance(v, dict):
+        for x in v.values(): walk(x)
+walk(json.load(sys.stdin))
+print(" ".join(sorted(found)))'
+{"from": "now-1h", "to": "now", "queries": [{"refId": "A", "datasource": {"type": "loki", "uid": "loki"}, "expr": "{service_name=\"slurm-jobs\"}", "queryType": "range", "maxLines": 1000}]}
+Q
+}
+got=$(jobs_of "${tokens[0]}") || fail "the admin could not query job logs"
+[ "$got" = "4242 4343 4444" ] || fail "the admin reads jobs: $got"
+got=$(jobs_of "${tokens[1]}") || fail "alice could not query job logs"
+[ "$got" = "4242" ] || fail "alice reads jobs: $got"
+got=$(jobs_of "${tokens[2]}") || fail "bob could not query job logs"
+[ "$got" = "4343" ] || fail "bob reads jobs: $got"
+echo "one organization; the admin reads every job, alice and bob only their own, no role refused"
+
+step "an earlier release's job logs organization goes on the next apply"
+on "$mon" 'sudo bash -s' <<'OLD'
+set -euo pipefail
+addr=$(ip -o route get 1.1.1.1 | sed -n 's/.* src \([^ ]*\).*/\1/p')
+cfg=$(mktemp); printf 'user = "admin:%s"\n' "$(cat /var/lib/terraform-vantage-agents/monitoring/grafana-admin-password)" >"$cfg"
+curl -fsS -o /dev/null -K "$cfg" -XPOST -H 'Content-Type: application/json' -d '{"name":"Slurm job logs"}' "http://$addr:3000/api/orgs"
+rm -f "$cfg"
+install -m 0640 -o root -g grafana /dev/null /etc/grafana/vantage-agents-orgs.env
+OLD
 
 step "turn job logs off: the Slurm settings apply, the collectors go"
 TF_VAR_collect_job_logs=false tf apply -auto-approve -input=false -no-color >"$here/observability/apply2.log" 2>&1 \
@@ -170,6 +234,18 @@ on "$node" 'test ! -e /etc/systemd/system/vantage-relay-io.service && test ! -e 
 on "$node" 'grep -q "^MetricsType=metrics/openmetrics" /etc/slurm/slurm.conf && grep -q "^AcctGatherProfileType=acct_gather_profile/influxdb" /etc/slurm/slurm.conf && sudo grep -q "^ProfileInfluxDBHost=" /etc/slurm/acct_gather.conf' \
   || fail "the Slurm settings are not in place"
 on "$node" "! grep -q RelayIO /etc/slurm/slurm.conf" || fail "relay settings left in slurm.conf"
+on "$mon" '! systemctl is-active -q vantage-loki-gate.service loki.service vantage-log-receiver.service' || fail "the gate, Loki or the receiver still runs"
+on "$mon" 'test ! -e /etc/grafana/vantage-agents-orgs.env' || fail "the old organization mapping is still there"
+on "$mon" 'sudo bash -s' <<'CHECK' || fail "Grafana still has job logs"
+set -euo pipefail
+addr=$(ip -o route get 1.1.1.1 | sed -n 's/.* src \([^ ]*\).*/\1/p')
+cfg=$(mktemp); printf 'user = "admin:%s"\n' "$(cat /var/lib/terraform-vantage-agents/monitoring/grafana-admin-password)" >"$cfg"
+c() { curl -s -o /dev/null -w '%{http_code}' -K "$cfg" "$@"; }
+[ "$(c "http://$addr:3000/api/datasources/uid/loki")" = 404 ] || { echo "the Loki data source is still there"; exit 1; }
+[ "$(c "http://$addr:3000/api/dashboards/uid/vantage-slurm-job-logs")" = 404 ] || { echo "the job logs dashboard is still there"; exit 1; }
+[ "$(c "http://$addr:3000/api/orgs/name/Slurm%20job%20logs")" = 404 ] || { echo "the old job logs organization is still there"; exit 1; }
+rm -f "$cfg"
+CHECK
 
 step "Prometheus scrapes slurmctld and every exporter"
 up=""

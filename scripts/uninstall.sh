@@ -658,7 +658,7 @@ grafana_site_cleanup() {
     rm -f "$cfg"
     return 0
   fi
-  for uid in prometheus influxdb; do
+  for uid in prometheus influxdb loki; do
     curl -fsS -o /dev/null -K "$cfg" -X DELETE "http://$addr:3000/api/datasources/uid/$uid" 2>/dev/null || true
   done
   id=$(curl -fsS -K "$cfg" "http://$addr:3000/api/orgs/name/Slurm%20job%20logs" 2>/dev/null \
@@ -674,7 +674,8 @@ uninstall_monitoring() {
   local state="$STATE_DIR/monitoring" grafana_ours=0 influx_ours=0
   [ "$(cat "$state/grafana-apt/packages" 2>/dev/null)" = grafana ] && grafana_ours=1
   [ "$(cat "$state/influx/packages" 2>/dev/null)" = influxdb ] && influx_ours=1
-  disable_units vantage-grafana-teams.timer vantage-grafana-log-org.timer
+  # vantage-grafana-log-org: an earlier release's, on a machine this release never ran on.
+  disable_units vantage-grafana-teams.timer vantage-grafana-log-org.timer vantage-loki-gate.service
   [ "$grafana_ours" = 1 ] || grafana_site_cleanup "$state"
   remove_noted "$state"
   # The drop-in directory, when nothing of the site's is in it.
@@ -710,6 +711,7 @@ uninstall_monitoring() {
   # shellcheck disable=SC2086 # one word per option
   apt-get $APT_WAIT update -qq >/dev/null 2>&1 || true
   purge_noted "$state/apt"
+  purge_noted "$state/apt-gate"
   forget_component "$state"
 }
 

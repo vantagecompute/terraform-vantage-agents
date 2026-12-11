@@ -2,9 +2,11 @@
 # The monitoring machine, as the vantage-observability charm sets it up, plus
 # job logs: Prometheus (127.0.0.1:9090), Grafana (:3000 on the machine's
 # routable address, behind the tunnel at /grafana), and as switched on:
-#   - Loki (127.0.0.1:3100) with a Vector receiver (:9880, basic auth) that
-#     only takes job logs in from the compute nodes. Loki itself has no
-#     authentication, so nothing outside this machine reaches it.
+#   - Loki (127.0.0.1:3100), one tenant per Slurm user, with a Vector receiver
+#     (:9880, basic auth) that only takes job logs in from the compute nodes,
+#     and the gate (127.0.0.1:$LOKI_GATE_PORT) Grafana reads it through: each
+#     user their own jobs, admins all (files/loki_gate.py). Loki and the gate
+#     listen on the loopback only.
 #   - InfluxDB 1.x (:8086, authenticated) for Slurm's job profiling.
 #   - The Grafana team sync (vantage-grafana-teams.timer) and the metering
 #     push (Prometheus remote_write as the cluster's client).
@@ -14,7 +16,8 @@
 
 STATE="$STATE_DIR/monitoring"
 GRAFANA_ENV=/etc/grafana/vantage-agents.env
-GRAFANA_ORGS_ENV=/etc/grafana/vantage-agents-orgs.env
+# An earlier release's: the organization mapping for the job logs organization.
+OLD_GRAFANA_ORGS_ENV=/etc/grafana/vantage-agents-orgs.env
 FILES="$STATE/files"
 ADDR=$(routable_address)
 
@@ -141,13 +144,22 @@ UNIT
 
 setup_log_receiver() {
   system_user_noted "$STATE" vector-receiver
+  system_user_noted "$STATE" loki-gate
   CHANGED=0
   RESTART_MARKER="$STATE/receiver.restart-pending"
   install_vector "$FILES"
   install -d -m 0750 -o root -g vector-receiver /etc/vantage-log-receiver
   install -d -m 0750 -o vector-receiver -g vector-receiver /var/lib/vantage-log-receiver
+  # The tenants the receiver wrote to, one file each: the gate reads the names.
+  install -d -m 0750 -o vector-receiver -g loki-gate "$LOG_TENANTS_DIR"
+  # Logs written before Loki had tenants are in its default one, "fake":
+  # admins keep reading them until they expire.
+  if [ -d /var/lib/loki/chunks/fake ] && [ ! -e "$LOG_TENANTS_DIR/fake" ]; then
+    install -m 0640 -o vector-receiver -g loki-gate /dev/null "$LOG_TENANTS_DIR/fake"
+  fi
   note_path /etc/vantage-log-receiver
   note_path /var/lib/vantage-log-receiver
+  note_path "$LOG_TENANTS_DIR"
   install_file "$(with_addr log-receiver.yaml)" /etc/vantage-log-receiver/vector.yaml 0640 root vector-receiver
   cat >"$HERE/receiver.service" <<UNIT
 # Managed by Terraform (module terraform-vantage-agents).
@@ -166,7 +178,7 @@ Restart=on-failure
 RestartSec=10
 NoNewPrivileges=true
 ProtectSystem=strict
-ReadWritePaths=/var/lib/vantage-log-receiver
+ReadWritePaths=/var/lib/vantage-log-receiver $LOG_TENANTS_DIR
 ProtectHome=true
 PrivateTmp=true
 
@@ -316,13 +328,16 @@ setup_grafana() {
   # source as sh (the settings are not sh).
   install_file "$(with_addr grafana.env)" "$GRAFANA_ENV" 0640 root grafana
   note_path "$GRAFANA_ENV"
-  [ -e "$GRAFANA_ORGS_ENV" ] || install -m 0640 -o root -g grafana /dev/null "$GRAFANA_ORGS_ENV"
-  note_path "$GRAFANA_ORGS_ENV"
-  printf '[Service]\nEnvironmentFile=%s\nEnvironmentFile=%s\n' "$GRAFANA_ENV" "$GRAFANA_ORGS_ENV" >"$HERE/grafana-dropin.conf"
+  printf '[Service]\nEnvironmentFile=%s\n' "$GRAFANA_ENV" >"$HERE/grafana-dropin.conf"
   # Only the module's file: the site may have drop-ins of its own here.
   install -d -m 0755 /etc/systemd/system/grafana-server.service.d
   unit_noted "$STATE" "$HERE/grafana-dropin.conf" /etc/systemd/system/grafana-server.service.d/10-vantage-agents.conf
   systemctl daemon-reload
+  # An earlier release mapped Grafana admins into a job logs organization.
+  if [ -e "$OLD_GRAFANA_ORGS_ENV" ]; then
+    rm -f "$OLD_GRAFANA_ORGS_ENV"
+    mark_changed
+  fi
   # An earlier release of the module kept its settings in /etc/default/grafana-server.
   if grep -qxF '# --- terraform-vantage-agents (managed) BEGIN ---' /etc/default/grafana-server 2>/dev/null; then
     sed -i '/^# --- terraform-vantage-agents (managed) BEGIN ---$/,/^# --- terraform-vantage-agents (managed) END ---$/d' /etc/default/grafana-server
@@ -343,6 +358,16 @@ setup_grafana() {
   for d in /var/lib/vantage-agents-dashboards/*.json; do
     [ -e "$HERE/dashboards/$(basename "$d")" ] || { rm -f "$d"; mark_changed; }
   done
+  # The job logs dashboard, for every user, outside the Administrator folder.
+  # The directory stays when job logs are off: emptied, Grafana removes the dashboard.
+  install -d -m 0755 -o root -g grafana "$JOB_LOGS_DASHBOARD_DIR"
+  note_path "$JOB_LOGS_DASHBOARD_DIR"
+  if [ "$COLLECT_JOB_LOGS" = true ]; then
+    install_file "$HERE/slurm_job_logs.json" "$JOB_LOGS_DASHBOARD_DIR/slurm_job_logs.json" 0644 root grafana
+  elif [ -e "$JOB_LOGS_DASHBOARD_DIR/slurm_job_logs.json" ]; then
+    rm -f "$JOB_LOGS_DASHBOARD_DIR/slurm_job_logs.json"
+    mark_changed
+  fi
   systemctl enable grafana-server.service
   start_service grafana-server.service
 
@@ -380,7 +405,7 @@ setup_grafana() {
     || die "Grafana does not take the admin password the module set."
 }
 
-# ---- Timers: the logs organization and the team sync ------------------------------------
+# ---- Timers: the team sync ----------------------------------------------------------------
 
 timer_service() {
   local name=$1 desc=$2 exec=$3 env=${4:-}
@@ -414,42 +439,67 @@ UNIT
   systemctl enable --now "$name.timer"
 }
 
-setup_log_org() {
-  local dir=/opt/vantage-agents/grafana-log-org
-  # Its files are not Grafana's: a change here restarts Grafana only through
-  # set_org_mapping, when the mapping itself changes.
+# ---- The Loki gate -----------------------------------------------------------------------
+
+# Grafana's Loki data source reads through it: each user their own jobs'
+# tenant, organization Admins every tenant (files/loki_gate.py).
+setup_loki_gate() {
+  local dir=/opt/vantage-agents/loki-gate
   CHANGED=0
-  RESTART_MARKER=
+  RESTART_MARKER="$STATE/gate.restart-pending"
+  apt_install_noted "$STATE/apt-gate" python3-cryptography
   install -d -m 0755 "$dir"
   note_path "$dir"
-  install_file "$HERE/grafana_log_org.py" "$dir/grafana_log_org.py" 0755 root root
-  install_file "$HERE/slurm_job_logs.json" "$dir/slurm_job_logs.json" 0644 root root
-  timer_service vantage-grafana-log-org "Keep Slurm job logs to Grafana admins" \
-    "/usr/bin/python3 -I $dir/grafana_log_org.py --grafana http://$ADDR:3000 --password-file $STATE/grafana-admin-password --loki http://127.0.0.1:3100 --dashboard $dir/slurm_job_logs.json"
-  systemctl start vantage-grafana-log-org.service || die "could not set up the Grafana organization for job logs: journalctl -u vantage-grafana-log-org"
-  local id
-  id=$(curl -fsS -K "$(as_user admin "$(cat "$STATE/grafana-admin-password")")" "http://$ADDR:3000/api/orgs/name/Slurm%20job%20logs" \
-    | python3 -I -c 'import json, sys; print(int(json.load(sys.stdin)["id"]))') \
-    || die "could not find the Grafana organization for job logs."
-  set_org_mapping "$id"
+  install_file "$HERE/loki_gate.py" "$dir/loki_gate.py" 0755 root root
+  cat >"$HERE/loki-gate.service" <<UNIT
+# Managed by Terraform (module terraform-vantage-agents).
+[Unit]
+Description=Let each Grafana user read their own Slurm job logs, admins all
+After=network-online.target loki.service grafana-server.service
+
+[Service]
+User=loki-gate
+Group=loki-gate
+ExecStart=/usr/bin/python3 -I $dir/loki_gate.py --listen 127.0.0.1:$LOKI_GATE_PORT --loki http://127.0.0.1:3100 --grafana http://$ADDR:3000 --tenants $LOG_TENANTS_DIR
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+  unit_noted "$STATE" "$HERE/loki-gate.service" /etc/systemd/system/vantage-loki-gate.service
+  systemctl daemon-reload
+  start_service vantage-loki-gate.service
+  wait_http "http://127.0.0.1:$LOKI_GATE_PORT/-/ready" vantage-loki-gate.service
 }
 
-# Grafana sets each user's organizations from the token at every sign-in and,
-# without a mapping, drops them from all but the main one: the mapping keeps
-# Grafana admins in the logs organization. Takes its id, or nothing for none.
-set_org_mapping() {
-  local id=${1:-}
-  CHANGED=0
-  RESTART_MARKER="$STATE/grafana.restart-pending"
-  if [ -n "$id" ]; then
-    sed "s|@LOGS_ORG@|$id|g" "$HERE/grafana-orgs.env" >"$HERE/grafana-orgs.env.final"
-  else
-    : >"$HERE/grafana-orgs.env.final"
+# An earlier release kept job logs in a Grafana organization of their own,
+# with a timer keeping its members to the server admins. The gate replaces
+# both: the timer, its files and the organization go.
+retire_log_org() {
+  local dir=/opt/vantage-agents/grafana-log-org unit id
+  for unit in vantage-grafana-log-org.timer vantage-grafana-log-org.service; do
+    if [ -e "/etc/systemd/system/$unit" ]; then
+      systemctl disable --now "$unit" >/dev/null 2>&1 || true
+      rm -f "/etc/systemd/system/$unit"
+      sed -i "\\|^/etc/systemd/system/$unit\$|d" "$FILES" 2>/dev/null || true
+    fi
+  done
+  systemctl daemon-reload
+  if [ -e "$dir" ]; then
+    rm -rf "$dir"
+    sed -i "\\|^$dir\$|d" "$FILES" 2>/dev/null || true
   fi
-  install_file "$HERE/grafana-orgs.env.final" "$GRAFANA_ORGS_ENV" 0640 root grafana
-  if [ "$CHANGED" = 1 ] || [ -f "$RESTART_MARKER" ]; then
-    start_service grafana-server.service
-    wait_http "http://$ADDR:3000/api/health" grafana-server.service
+  id=$(curl -fs -K "$(as_user admin "$(cat "$STATE/grafana-admin-password")")" "http://$ADDR:3000/api/orgs/name/Slurm%20job%20logs" 2>/dev/null \
+    | python3 -I -c 'import json, sys; print(int(json.load(sys.stdin)["id"]))' 2>/dev/null) || id=""
+  if [ -n "$id" ]; then
+    curl -fsS -o /dev/null -X DELETE -K "$(as_user admin "$(cat "$STATE/grafana-admin-password")")" "http://$ADDR:3000/api/orgs/$id" \
+      || die "could not remove the old Slurm job logs organization from Grafana."
+    say "removed the old Slurm job logs organization: job logs are in the main organization now"
   fi
 }
 
@@ -502,7 +552,7 @@ if [ "$COLLECT_JOB_LOGS" = true ]; then
   setup_loki
   setup_log_receiver
 else
-  switched_off vantage-grafana-log-org.timer vantage-log-receiver.service loki.service
+  switched_off vantage-loki-gate.service vantage-log-receiver.service loki.service
 fi
 if [ "$JOB_PROFILING" = true ]; then
   setup_influxdb
@@ -510,10 +560,9 @@ else
   switched_off influxdb.service
 fi
 setup_grafana
+retire_log_org
 if [ "$COLLECT_JOB_LOGS" = true ]; then
-  setup_log_org
-else
-  set_org_mapping
+  setup_loki_gate
 fi
 if [ "$TEAMS_SYNC" = true ]; then
   setup_teams_sync

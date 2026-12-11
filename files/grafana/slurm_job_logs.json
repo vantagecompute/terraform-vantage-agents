@@ -1,7 +1,7 @@
 {
   "uid": "vantage-slurm-job-logs",
   "title": "Slurm job logs",
-  "vantage_version": "1",
+  "vantage_version": "2",
   "tags": [
     "slurm",
     "logs"
@@ -12,7 +12,7 @@
     "from": "now-6h",
     "to": "now"
   },
-  "description": "Output of Slurm jobs, relayed by Slurm's relay_io plugin. Every user's output: admins only.",
+  "description": "Output of Slurm jobs, relayed by Slurm's relay_io plugin. Each user sees their own jobs; Grafana admins see every user's.",
   "templating": {
     "list": [
       {

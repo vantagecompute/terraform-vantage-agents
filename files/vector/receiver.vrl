@@ -3,6 +3,10 @@
 # job_event for job and step starts and ends) and slurm_stream. Structured
 # metadata (slurm_job_id, slurm_user, ...) carries only what the record has:
 # output lines name no partition or account, job events no task.
+# The Loki tenant is slurm-<the job's user>: each user reads their own
+# (files/loki_gate.py applies the same rule to Grafana logins). A record without
+# a user, or with a name a tenant cannot have, goes to slurm-_unattributed,
+# which only admins read. Here only the part after "slurm-".
 if !is_object(.slurm) || !is_string(.type) || !is_integer(.time) {
   abort
 }
@@ -22,7 +26,12 @@ if slurm.account != null { meta.account = to_string(slurm.account) ?? "" }
 if slurm.step_id != null { meta.step = to_string(slurm.step_id) ?? "" }
 if slurm.task_id_global != null { meta.task = to_string(slurm.task_id_global) ?? "" }
 
+user = to_string(meta.user)
+tenant = "_unattributed"
+if match(user, r'^[A-Za-z0-9][A-Za-z0-9_.-]{0,99}$') { tenant = user }
+
 . = {}
+.tenant_user = tenant
 .timestamp = from_unix_timestamp!(time, unit: "nanoseconds")
 .cluster = to_string(slurm.cluster) ?? "unknown"
 .node = to_string(slurm.node) ?? "unknown"

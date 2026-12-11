@@ -69,6 +69,15 @@ locals {
   grafana_external_url  = local.vantage_env != "" ? "https://${var.client_id}.clusters.${local.vantage_env}/grafana/" : ""
   grafana_external_host = local.vantage_env != "" ? "${var.client_id}.clusters.${local.vantage_env}" : ""
   dashboards_dir        = "/var/lib/vantage-agents-dashboards"
+  # The job logs dashboard: for every user (each reads only their own jobs), so
+  # outside the Administrator folder, and its own directory, which Grafana's
+  # file provider would otherwise also read from under dashboards_dir.
+  job_logs_dashboard_dir = "/var/lib/vantage-agents-job-logs-dashboard"
+  # Between Grafana's Loki data source and Loki: picks each user's tenant from
+  # the identity token Grafana signs (files/loki_gate.py).
+  loki_gate_port = 3101
+  # The tenants the receiver has written to, one file each, for the gate.
+  log_tenants_dir = "/var/lib/vantage-log-tenants"
 
   # ---- Rendered settings ------------------------------------------------------------
   strip_port = [{ source_labels = ["__address__"], regex = "(.*):\\d+", target_label = "instance", replacement = "$${1}" }]
@@ -123,16 +132,6 @@ locals {
 
   # Where a Grafana grant lives in a Vantage token, as vdeployer and the charm read it.
   grafana_roles = "(resource_access.\"${var.client_id}\".application_roles || `[]`)"
-  # Grafana sets each user's organizations from the token at every sign-in:
-  # the roles of the main organization (1), plus the logs organization for
-  # Grafana admins (its id, @LOGS_ORG@, once it exists). "\:" is a colon
-  # inside a role name; the single quotes keep the backslash in systemd's
-  # environment file.
-  grafana_orgs_env = join("\n", [
-    "GF_AUTH_JWT_ORG_ATTRIBUTE_PATH=${local.grafana_roles}",
-    "GF_AUTH_JWT_ORG_MAPPING='grafana\\:admin:1:Admin grafana\\:write:1:Editor grafana\\:read:1:Viewer grafana\\:admin:@LOGS_ORG@:Admin'",
-    "",
-  ])
   grafana_env = join("\n", concat(
     [
       "GF_SERVER_HTTP_ADDR=@ADDR@",
@@ -186,16 +185,36 @@ locals {
         isDefault      = false, editable = false, jsonData = { httpMode = "POST" }
         secureJsonData = { password = local.influx_grafana_password }
       }] : [],
+      # Through the gate, never Loki itself: the gate picks the tenants.
+      var.collect_job_logs ? [{
+        name     = "loki", uid = "loki", type = "loki", access = "proxy"
+        url      = "http://127.0.0.1:${local.loki_gate_port}", isDefault = false, editable = false
+        jsonData = { maxLines = 5000 }
+      }] : [],
+    )
+    # A feature switched off takes its data source with it: Grafana keeps one
+    # that is only left out of the file.
+    deleteDatasources = concat(
+      var.job_profiling ? [] : [{ name = "influxdb", orgId = 1 }],
+      var.collect_job_logs ? [] : [{ name = "loki", orgId = 1 }],
     )
   })
 
   grafana_dashboard_provider = yamlencode({
     apiVersion = 1
-    providers = [{
-      name            = "vantage-slurm", type = "file", folder = "Administrator", folderUid = "vantage-administrator"
-      disableDeletion = false, allowUiUpdates = true
-      options         = { path = local.dashboards_dir, foldersFromFilesStructure = false }
-    }]
+    providers = [
+      {
+        name            = "vantage-slurm", type = "file", folder = "Administrator", folderUid = "vantage-administrator"
+        disableDeletion = false, allowUiUpdates = true
+        options         = { path = local.dashboards_dir, foldersFromFilesStructure = false }
+      },
+      # Empty when job logs are off, which removes the dashboard.
+      {
+        name            = "vantage-job-logs", type = "file", folder = ""
+        disableDeletion = false, allowUiUpdates = false
+        options         = { path = local.job_logs_dashboard_dir, foldersFromFilesStructure = false }
+      },
+    ]
   })
 
   dashboards = {
@@ -204,8 +223,10 @@ locals {
     if var.job_profiling || f != "job_profiling.json"
   }
 
+  # One tenant per Slurm user: the receiver writes each record to its user's
+  # tenant, and the gate lets Grafana read a user's own or, for admins, all.
   loki_yaml = yamlencode({
-    auth_enabled = false
+    auth_enabled = true
     server = {
       http_listen_address = "127.0.0.1", http_listen_port = 3100
       grpc_listen_address = "127.0.0.1", grpc_listen_port = 9096, log_level = "info"
@@ -224,7 +245,9 @@ locals {
     # Job output has no log levels; Loki would guess them from the text.
     limits_config = { allow_structured_metadata = true, discover_log_levels = false, retention_period = "${var.job_log_retention_days * 24}h" }
     compactor     = { working_directory = "/var/lib/loki/compactor", retention_enabled = true, delete_request_store = "filesystem" }
-    analytics     = { reporting_enabled = false }
+    # An admin's query reads every tenant at once ("a|b|c").
+    querier   = { multi_tenant_queries_enabled = true }
+    analytics = { reporting_enabled = false }
   })
 
   log_receiver_yaml = yamlencode({
@@ -236,29 +259,54 @@ locals {
       decoding = { codec = "json" }
       framing  = { method = "newline_delimited" }
     } }
-    transforms = { shape = {
-      type          = "remap"
-      inputs        = ["nodes"]
-      drop_on_error = true
-      source        = file("${path.module}/files/vector/receiver.vrl")
-    } }
-    sinks = { loki = {
-      type     = "loki"
-      inputs   = ["shape"]
-      endpoint = "http://127.0.0.1:3100"
-      encoding = { codec = "text" }
-      labels = {
-        service_name    = "slurm-jobs"
-        cluster         = "{{ cluster }}"
-        node            = "{{ node }}"
-        slurm_component = "{{ component }}"
-        slurm_stream    = "{{ stream }}"
+    transforms = {
+      shape = {
+        type          = "remap"
+        inputs        = ["nodes"]
+        drop_on_error = true
+        source        = file("${path.module}/files/vector/receiver.vrl")
       }
-      # Each field the record has, as slurm_<name>; an absent one is left out.
-      structured_metadata = { "slurm_*" = "{{ meta }}" }
-      out_of_order_action = "accept"
-      buffer              = { type = "disk", max_size = 268435488, when_full = "block" }
-    } }
+      # The name of each tenant, the first time it comes by, for the gate's
+      # list of what an admin reads. Only the name: never a job's output.
+      tenant_names = {
+        type   = "remap"
+        inputs = ["shape"]
+        source = ". = { \"tenant_user\": .tenant_user, \"message\": \"slurm-\" + string!(.tenant_user) }"
+      }
+      tenant_first = {
+        type   = "dedupe"
+        inputs = ["tenant_names"]
+        fields = { match = ["tenant_user"] }
+        cache  = { num_events = 100000 }
+      }
+    }
+    sinks = {
+      tenants = {
+        type     = "file"
+        inputs   = ["tenant_first"]
+        path     = "${local.log_tenants_dir}/slurm-{{ tenant_user }}"
+        encoding = { codec = "text" }
+      }
+      loki = {
+        type     = "loki"
+        inputs   = ["shape"]
+        endpoint = "http://127.0.0.1:3100"
+        # A fixed prefix: Vector refuses a template made of event fields alone.
+        tenant_id = "slurm-{{ tenant_user }}"
+        encoding  = { codec = "text" }
+        labels = {
+          service_name    = "slurm-jobs"
+          cluster         = "{{ cluster }}"
+          node            = "{{ node }}"
+          slurm_component = "{{ component }}"
+          slurm_stream    = "{{ stream }}"
+        }
+        # Each field the record has, as slurm_<name>; an absent one is left out.
+        structured_metadata = { "slurm_*" = "{{ meta }}" }
+        out_of_order_action = "accept"
+        buffer              = { type = "disk", max_size = 268435488, when_full = "block" }
+      }
+    }
   })
 
   relay_collector_yaml = yamlencode({
@@ -406,6 +454,9 @@ locals {
         PROFILING_RETENTION_DAYS = tostring(var.job_profiling_retention_days)
         GRAFANA_VERSION          = var.grafana_version
         COLLECT_JOB_LOGS         = tostring(var.collect_job_logs)
+        LOKI_GATE_PORT           = tostring(local.loki_gate_port)
+        LOG_TENANTS_DIR          = local.log_tenants_dir
+        JOB_LOGS_DASHBOARD_DIR   = local.job_logs_dashboard_dir
         JOB_PROFILING            = tostring(var.job_profiling)
         METERING                 = tostring(var.metering)
         TEAMS_SYNC               = tostring(var.grafana_teams_sync)
@@ -414,7 +465,6 @@ locals {
         {
           "prometheus.yml"          = local.prometheus_yml
           "grafana.env"             = local.grafana_env
-          "grafana-orgs.env"        = local.grafana_orgs_env
           "datasources.yaml"        = local.grafana_datasources
           "dashboard-provider.yaml" = local.grafana_dashboard_provider
         },
@@ -422,7 +472,7 @@ locals {
         var.collect_job_logs ? {
           "loki.yaml"           = local.loki_yaml
           "log-receiver.yaml"   = local.log_receiver_yaml
-          "grafana_log_org.py"  = file("${path.module}/files/grafana_log_org.py")
+          "loki_gate.py"        = file("${path.module}/files/loki_gate.py")
           "slurm_job_logs.json" = file("${path.module}/files/grafana/slurm_job_logs.json")
         } : {},
         var.job_profiling ? { "influxdb.conf" = local.influxdb_conf } : {},
