@@ -12,6 +12,7 @@ lint:
     python3 -I tests/test_slurm_jwt.py
     python3 -I tests/test_slurm_settings.py
     python3 -I tests/test_loki_gate.py
+    python3 -I tests/test_grafana_teams.py
 
 # Apply the module twice against a throwaway Ubuntu 26.04 VM and check that the
 # second apply changes nothing, then destroy it and check the node is clean.

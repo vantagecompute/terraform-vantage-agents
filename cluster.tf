@@ -69,10 +69,9 @@ locals {
   grafana_external_url  = local.vantage_env != "" ? "https://${var.client_id}.clusters.${local.vantage_env}/grafana/" : ""
   grafana_external_host = local.vantage_env != "" ? "${var.client_id}.clusters.${local.vantage_env}" : ""
   dashboards_dir        = "/var/lib/vantage-agents-dashboards"
-  # The job logs dashboard: for every user (each reads only their own jobs), so
-  # outside the Administrator folder, and its own directory, which Grafana's
-  # file provider would otherwise also read from under dashboards_dir.
-  job_logs_dashboard_dir = "/var/lib/vantage-agents-job-logs-dashboard"
+  # Where an older version provisioned the job logs dashboard (General); the
+  # team sync now files it with the cluster's other boards.
+  old_job_logs_dashboard_dir = "/var/lib/vantage-agents-job-logs-dashboard"
   # Between Grafana's Loki data source and Loki: picks each user's tenant from
   # the identity token Grafana signs (files/loki_gate.py).
   loki_gate_port = 3101
@@ -209,20 +208,37 @@ locals {
         disableDeletion = false, allowUiUpdates = true
         options         = { path = local.dashboards_dir, foldersFromFilesStructure = false }
       },
-      # Empty when job logs are off, which removes the dashboard.
-      {
-        name            = "vantage-job-logs", type = "file", folder = ""
-        disableDeletion = false, allowUiUpdates = false
-        options         = { path = local.job_logs_dashboard_dir, foldersFromFilesStructure = false }
-      },
     ]
   })
 
-  dashboards = {
-    for f in fileset("${path.module}/files/grafana/dashboards", "*.json") :
-    "dashboards/${f}" => file("${path.module}/files/grafana/dashboards/${f}")
-    if var.job_profiling || f != "job_profiling.json"
-  }
+  dashboards = merge(
+    {
+      for f in fileset("${path.module}/files/grafana/dashboards", "*.json") :
+      "dashboards/${f}" => file("${path.module}/files/grafana/dashboards/${f}")
+      if var.job_profiling || f != "job_profiling.json"
+    },
+    # The team sync publishes the job logs board with the cluster's other boards.
+    # Without it there is no owner team, and the board goes where vdeployer files
+    # a cluster with no owner: the Administrator folder. Named as the sync names
+    # it (the client id without its organization id), so its uid is the same
+    # either way; without its link to Cluster Logging, which only the sync
+    # publishes; and left out when that uid is longer than Grafana takes, as the
+    # sync leaves it out.
+    var.collect_job_logs && !var.grafana_teams_sync && length("slurm-${local.board_cluster}-job-logs") <= 40 ? {
+      "dashboards/slurm_job_logs.json" = jsonencode(merge(
+        jsondecode(replace(
+          file("${path.module}/files/grafana_teams/dashboards/job-logs.json"),
+          "__CLUSTER__", trim(jsonencode(local.board_cluster), "\""),
+        )),
+        { links = [] },
+      ))
+    } : {},
+  )
+  # The sync's cluster_name_from_client_id: the client id without a trailing organization id.
+  board_cluster = try(
+    regex("^(.+)-[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$", trimspace(var.client_id))[0],
+    trimspace(var.client_id),
+  )
 
   # One tenant per Slurm user: the receiver writes each record to its user's
   # tenant, and the gate lets Grafana read a user's own or, for admins, all.
@@ -468,7 +484,7 @@ locals {
         COLLECT_JOB_LOGS         = tostring(var.collect_job_logs)
         LOKI_GATE_PORT           = tostring(local.loki_gate_port)
         LOG_TENANTS_DIR          = local.log_tenants_dir
-        JOB_LOGS_DASHBOARD_DIR   = local.job_logs_dashboard_dir
+        OLD_JOB_LOGS_DIR         = local.old_job_logs_dashboard_dir
         JOB_PROFILING            = tostring(var.job_profiling)
         METERING                 = tostring(var.metering)
         TEAMS_SYNC               = tostring(var.grafana_teams_sync)
@@ -482,10 +498,9 @@ locals {
         },
         local.dashboards,
         var.collect_job_logs ? {
-          "loki.yaml"           = local.loki_yaml
-          "log-receiver.yaml"   = local.log_receiver_yaml
-          "loki_gate.py"        = file("${path.module}/files/loki_gate.py")
-          "slurm_job_logs.json" = file("${path.module}/files/grafana/slurm_job_logs.json")
+          "loki.yaml"         = local.loki_yaml
+          "log-receiver.yaml" = local.log_receiver_yaml
+          "loki_gate.py"      = file("${path.module}/files/loki_gate.py")
         } : {},
         var.job_profiling ? { "influxdb.conf" = local.influxdb_conf } : {},
         var.grafana_teams_sync ? merge(

@@ -18,7 +18,7 @@ And on the cluster's other machines (`cluster_hosts`), what the Juju bundle give
 
 - **SSSD on every machine** (`install_sssd`), the controller included, which Slurm needs to build a job's credential.
 - **Monitoring** (`install_observability`): a monitoring machine of its own with Prometheus and Grafana as the `vantage-observability` charm sets them up (the Slurm dashboards, users signed in with their Vantage token, served at `/grafana` through the tunnel, the Grafana team sync and the metering push), and the exporters on each machine. See [Monitoring](#monitoring).
-- **Job logs** (`collect_job_logs`): every job's output, through Slurm 26.11's own relay, in Loki and in Grafana, where each user reads their own jobs and Grafana admins every job. See [Job logs](#job-logs).
+- **Job logs** (`collect_job_logs`): every job's output, through Slurm 26.11's own relay, in Loki and in Grafana, on the cluster's boards in its owner team's folder, where each member reads their own jobs and Grafana admins every job. See [Job logs](#job-logs).
 - **Job profiling** (`job_profiling`): per-task series of every job in InfluxDB, with the Job Profiling dashboard.
 - **Shared storage** (`install_shared_storage`): `/home` and `/vref-work` over NFS, as the bundle's NFS units share them. See [Shared storage](#shared-storage).
 
@@ -262,9 +262,46 @@ They are set up in three phases: the servers (the monitoring machine and the NFS
 With `install_observability = true` and a `monitoring_host`, the module sets up the monitoring machine as the `vantage-observability` charm does:
 
 - **Prometheus** 2.53.5 on `127.0.0.1:9090`, scraping slurmctld's own metrics (`:6817/metrics/{jobs,nodes,partitions,scheduler,jobs-users-accts}`), the node, per-job and allocation exporters, every `scrape_interval`, kept `metrics_retention_days`. With `metering` (on by default), it sends the billed Slurm usage series to `https://apis.<env>/metering/v1/write` as the cluster's client, which must hold `metering:slurm-usage:upsert`.
-- **Grafana** (`grafana_version`, from `apt.grafana.com`) on the machine's address, port 3000, with the Slurm dashboards in the Administrator folder. Users sign in with their Vantage token, which Grafana checks itself against the realm's keys: `grafana:admin`, `grafana:write` and `grafana:read` on the cluster's client make a user a server admin, an Editor or a Viewer, and no grant means no access. The login form is off. The built-in `admin` gets a random password, kept in `/var/lib/terraform-vantage-agents/monitoring/grafana-admin-password` (root only), for the module's own timers. The module's Grafana settings are in `/etc/grafana/vantage-agents.env`, which a drop-in adds to `grafana-server.service`; `/etc/default/grafana-server` stays the package's. A Grafana the monitoring machine already has is used as it is: the module adds no repository or pin, changes neither its version nor its admin password (it uses `admin`/`admin` if that works, or the password you put in `grafana-admin-password`), and destroy takes back its data sources; the teams and folders the team sync made stay. When the machine already has an `apt.grafana.com` source, the module uses it instead of adding its own.
+- **Grafana** (`grafana_version`, from `apt.grafana.com`) on the machine's address, port 3000, with the module's own system boards (node exporter, cluster, node and partition overviews) in the Administrator folder. Users sign in with their Vantage token, which Grafana checks itself against the realm's keys: `grafana:admin`, `grafana:write` and `grafana:read` on the cluster's client make a user a server admin, an Editor or a Viewer, and no grant means no access. The login form is off. The built-in `admin` gets a random password, kept in `/var/lib/terraform-vantage-agents/monitoring/grafana-admin-password` (root only), for the module's own timers. The module's Grafana settings are in `/etc/grafana/vantage-agents.env`, which a drop-in adds to `grafana-server.service`; `/etc/default/grafana-server` stays the package's. A Grafana the monitoring machine already has is used as it is: the module adds no repository or pin, changes neither its version nor its admin password (it uses `admin`/`admin` if that works, or the password you put in `grafana-admin-password`), and destroy takes back its data sources; the teams and folders the team sync made stay. When the machine already has an `apt.grafana.com` source, the module uses it instead of adding its own.
 - **The tunnel route**: with `install_tunnel`, the auth proxy serves Grafana at `/grafana`, as the charm publishes it.
-- **The Grafana team sync** (`grafana_teams_sync`, on by default): every minute, each of the cluster's Vantage teams becomes a Grafana team with its members and a folder of Slurm dashboards, and the Administrator folder is kept to admins. `grafana_owner_team` names the team whose folder holds the cluster-wide boards.
+- **The Grafana team sync** (`grafana_teams_sync`, on by default): every minute, each of the cluster's Vantage teams becomes a Grafana team with its members and a folder, the cluster's Slurm dashboards are published in its owner team's folder, and the Administrator folder is kept to admins. See [The cluster's dashboards](#the-clusters-dashboards).
+
+### The cluster's dashboards
+
+The team sync lays Grafana out as vdeployer does, so the Vantage console finds a cluster's boards the same way on either kind of cluster:
+
+```
+Administrator                     uid vantage-administrator       the Admin role only
+<team>                            uid <team id>                   the team: Edit; no Viewer or Editor role
+  slurm                           uid <team8>-slurm               (owner team only, inherits)
+    <cluster>                     uid <team8>-slurm-<cluster>
+      <cluster> - Cluster Overview          slurm-<cluster>-cluster-overview
+      <cluster> - Partitions Deep Dive      slurm-<cluster>-partitions
+      <cluster> - Node Health & Resources   slurm-<cluster>-nodes
+      <cluster> - Job Analytics             slurm-<cluster>-jobs
+      <cluster> - Scheduler & Backfill      slurm-<cluster>-scheduler
+      <cluster> - Users & Accounts          slurm-<cluster>-users-accounts
+      <cluster> - Job Profiling             slurm-<cluster>-job-profiling   (job_profiling)
+      <cluster> - Cluster Logging           slurm-<cluster>-cluster-logging (collect_job_logs)
+      <cluster> - Job Logs                  slurm-<cluster>-job-logs        (collect_job_logs)
+```
+
+`<team8>` is the first 8 characters of the team id, and `<cluster>` is the client id without its organization id. Every team gets its folder; only the owner team's holds `slurm/<cluster>`, so only its members and Grafana admins open the cluster's boards. Nothing else is made under a team: vdeployer's `develop/` and `kubernetes/` folders belong to a Kubernetes cluster. Nothing sits at the root (General).
+
+- **Owner team**: `grafana_owner_team` (v8x passes `--team`), matched ignoring case; else a team named after the client id; else the cluster's only team. With none of these (several teams and no `grafana_owner_team`), the boards go in the Administrator folder, as vdeployer files a cluster it knows no owner for, and `/var/lib/vantage-grafana-teams/last-result.json` says why. A `grafana_owner_team` that is not one of the cluster's teams (renamed, mistyped) moves nothing: the boards stay where they are, as vdeployer keeps a board whose owner it cannot resolve, until the name is fixed.
+- **Pruning**: a board the sync no longer publishes is deleted (job profiling without InfluxDB, the log boards without Loki). When the owner changes, the boards move, and the old owner's `slurm/<cluster>` and `slurm` folders are deleted once empty. A folder holding a board or library panel someone made there is kept, and so is one Grafana refuses to delete (it holds alert rules).
+- **The boards** are vdeployer's: `tools/export_slurm_dashboards.py` regenerates `files/grafana_teams/dashboards/` from a vdeployer checkout (`SOURCE` names the commit), changing only the InfluxDB uid and the Loki scope (service `slurm-jobs` where vdeployer has a Kubernetes namespace). Panel ids and variables are vdeployer's. Job Logs is this module's own: every job's output with the Slurm field filters (see [Filtering job logs](#filtering-job-logs)).
+- **Without the team sync** there is no owner team: the Job Logs board is provisioned into the Administrator folder, so only Grafana admins open it, and the other Slurm boards are not published. Turning the sync off leaves what it published where it was.
+
+#### A job's output, for the console
+
+The Cluster Logging board's **Job Output** panel (id 27, as on vdeployer) shows one job's output, newest first. The console embeds it as a solo panel through the cluster's tunnel, which signs the user in:
+
+```
+https://<client id>.clusters.<env>/grafana/d-solo/slurm-<cluster>-cluster-logging?orgId=1&panelId=27&var-log_job=<job id>&from=<start ms>&to=<end ms>
+```
+
+Set `from` a little before the job started and `to` after it ended (or `now`, with `&refresh=10s` for a running job). The user sees the output only if the job is theirs, through the Loki gate, and the board only if they are in the owner team; Grafana admins see every job. `var-log_search=<text>` narrows the lines.
 
 On each `slurmctld` machine it sets `MetricsType=metrics/openmetrics` in `slurm.conf`, restarts slurmctld and runs `scontrol reconfigure`. Like the token settings, a key the site already set to something else stops the apply instead of being taken over, and destroy puts back what was there.
 
@@ -280,7 +317,7 @@ With `collect_job_logs = true` (Slurm 26.11 or newer), every job's output goes t
 2. A collector on each `slurmd` machine (Vector, as root with no capabilities, as Slurm requires of the socket's owner) forwards them to a receiver on the monitoring machine (port 9880, basic auth), buffering on disk while it is away.
 3. The receiver writes them to Loki (`127.0.0.1:3100`, kept `job_log_retention_days`), in a tenant named after the job's Slurm user (`slurm-<user>`). Stream labels: `service_name` (`slurm-jobs`), `cluster`, `node`, `slurm_component` (`job` for output, `job_event` for starts and ends), `slurm_stream` and `slurm_user`. Structured metadata: `slurm_job_id`, `slurm_sluid`, `slurm_step`, `slurm_task`, `slurm_partition` and `slurm_account`. Slurm names the partition and account on job events only; the receiver copies them onto the job's output lines.
 
-Each user reads the output of their own jobs, and Grafana admins (`grafana:admin`) read every job's. The Loki data source and the **Slurm Job Logs** dashboard are in Grafana's main organization, in the General folder, for everyone who can sign in.
+Each user reads the output of their own jobs, and Grafana admins (`grafana:admin`) read every job's. The Loki data source is in Grafana's main organization, and the **Cluster Logging** and **Job Logs** boards are with the cluster's other boards (see [The cluster's dashboards](#the-clusters-dashboards)), so only the owner team's members and Grafana admins open them. Outside the owner team, a Grafana Editor (`grafana:write`) can still query their own jobs in **Explore**, which Viewers do not get.
 
 Grafana cannot keep a data source from some members of an organization, so the check is made between Grafana and Loki, by a gate on the monitoring machine (`vantage-loki-gate.service`, `127.0.0.1:3101`, `files/loki_gate.py`):
 
@@ -296,13 +333,13 @@ The stream labels are in the query builder's **Label filters** list. The structu
 - In the builder, **Operations > Label filters > Label filter expression**, for example `slurm_job_id` `=` `4242`.
 - In code mode, `{service_name="slurm-jobs"} | slurm_job_id="4242" | slurm_partition="gpu"`. After the `|`, Grafana suggests the field names it finds in recent lines.
 - In a log line's details, the filter buttons next to a field.
-- On a dashboard, a Query variable on the `loki` data source with query type **Detected field values**, a field such as `slurm_job_id`, and a stream selector such as `{service_name="slurm-jobs"}`; then `| slurm_job_id=~"$job"` in the panels. The values come from recent lines, so a rare value may be missing from the list; give "All" the custom value `.*`, which also passes lines without the field. Stream labels use **Label values** instead. The Slurm Job Logs dashboard does both.
+- On a dashboard, a Query variable on the `loki` data source with query type **Detected field values**, a field such as `slurm_job_id`, and a stream selector such as `{service_name="slurm-jobs"}`; then `| slurm_job_id=~"$job"` in the panels. The values come from recent lines, so a rare value may be missing from the list; give "All" the custom value `.*`, which also passes lines without the field. Stream labels use **Label values** instead. The Job Logs board (`slurm-<cluster>-job-logs`) does both.
 
 The per-job fields stay structured metadata on purpose: as labels, every job would make new Loki streams, and a large array job would hit Loki's limit of 5000 active streams per tenant, after which Loki drops lines. `slurm_user` costs nothing as a label, as each tenant holds one user. A field filter reads every line of the streams the selector picks, so narrow the selector (`slurm_component`, `node`, `slurm_user`) and the time range first.
 
 The receiver keeps a job's partition and account in memory from its `job_start`. After the receiver restarts, the output of jobs already running carries neither until they are requeued. A record whose user cannot be a tenant name keeps the name as `slurm_user_unmapped`, in `slurm-_unattributed`.
 
-An earlier release kept job logs in a Grafana organization of their own, **Slurm job logs**. The next apply removes that organization, its timer and `/etc/grafana/vantage-agents-orgs.env`. Logs written before tenants were switched on stay in Loki's default tenant (`fake`), which admins keep reading until they expire.
+An earlier release provisioned a **Slurm job logs** board in General (`vantage-slurm-job-logs`). The next apply removes its provider and directory, Grafana the board, and the team sync deletes it if Grafana kept it. An earlier one still kept job logs in a Grafana organization of their own, **Slurm job logs**. The next apply removes that organization, its timer and `/etc/grafana/vantage-agents-orgs.env`. Logs written before tenants were switched on stay in Loki's default tenant (`fake`), which admins keep reading until they expire.
 
 Things to know:
 

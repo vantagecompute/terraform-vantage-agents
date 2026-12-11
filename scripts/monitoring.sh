@@ -358,14 +358,11 @@ setup_grafana() {
   for d in /var/lib/vantage-agents-dashboards/*.json; do
     [ -e "$HERE/dashboards/$(basename "$d")" ] || { rm -f "$d"; mark_changed; }
   done
-  # The job logs dashboard, for every user, outside the Administrator folder.
-  # The directory stays when job logs are off: emptied, Grafana removes the dashboard.
-  install -d -m 0755 -o root -g grafana "$JOB_LOGS_DASHBOARD_DIR"
-  note_path "$JOB_LOGS_DASHBOARD_DIR"
-  if [ "$COLLECT_JOB_LOGS" = true ]; then
-    install_file "$HERE/slurm_job_logs.json" "$JOB_LOGS_DASHBOARD_DIR/slurm_job_logs.json" 0644 root grafana
-  elif [ -e "$JOB_LOGS_DASHBOARD_DIR/slurm_job_logs.json" ]; then
-    rm -f "$JOB_LOGS_DASHBOARD_DIR/slurm_job_logs.json"
+  # An older version provisioned the job logs dashboard into General from its
+  # own directory. Its provider is gone from the file above, and Grafana deletes
+  # a dashboard whose provider is gone when it restarts.
+  if [ -d "$OLD_JOB_LOGS_DIR" ]; then
+    rm -rf "$OLD_JOB_LOGS_DIR"
     mark_changed
   fi
   systemctl enable grafana-server.service
@@ -559,6 +556,12 @@ if [ "$JOB_PROFILING" = true ]; then
 else
   switched_off influxdb.service
 fi
+# Off, the sync stops before Grafana's provisioning changes: a pass running
+# meanwhile would publish boards the provisioned files now hold. Stopping the
+# oneshot service waits for a running pass to end.
+if [ "$TEAMS_SYNC" != true ]; then
+  switched_off vantage-grafana-teams.timer vantage-grafana-teams.service
+fi
 setup_grafana
 retire_log_org
 if [ "$COLLECT_JOB_LOGS" = true ]; then
@@ -566,7 +569,5 @@ if [ "$COLLECT_JOB_LOGS" = true ]; then
 fi
 if [ "$TEAMS_SYNC" = true ]; then
   setup_teams_sync
-else
-  switched_off vantage-grafana-teams.timer
 fi
 say "monitoring is up: Grafana on $ADDR:3000$([ "$COLLECT_JOB_LOGS" = true ] && echo ", job logs received on $ADDR:9880")"

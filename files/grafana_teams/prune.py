@@ -110,7 +110,8 @@ def remove_managed_subfolders(grafana: GrafanaClient, team_folder_uid: str) -> i
         if any(MANAGED_TAG not in (b.get("tags") or []) for b in boards):
             logger.warning("grafana_teams: folder %s holds a dashboard the sync did not publish; kept", uid)
             return False
-        grafana.delete_folder(uid)
+        if not grafana.try_delete_folder(uid):
+            return False
         removed += 1
         logger.info("grafana_teams: removed folder %s and its %d published dashboard(s)", uid, len(boards))
         return True
@@ -150,10 +151,11 @@ def prune_removed_teams(
                 title,
                 uid,
             )
-        else:
-            grafana.delete_folder(uid)
+        elif grafana.try_delete_folder(uid):
             removed_folders += 1
             logger.info("grafana_teams: removed folder %s of team %r", uid, title)
+        else:
+            kept += 1
         grafana.delete_team(team_id)
         removed_teams += 1
         logger.info("grafana_teams: removed team %r (id=%s)", title, team_id)

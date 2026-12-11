@@ -138,8 +138,12 @@ for ds in prometheus influxdb loki; do
   g "http://$addr:3000/api/datasources/uid/$ds/health" | grep -q '"status":"OK"' || { echo "$ds data source is not healthy"; exit 1; }
 done
 g "http://$addr:3000/api/datasources/uid/loki" | grep -q '"url":"http://127.0.0.1:3101"' || { echo "Loki is not read through the gate"; exit 1; }
-g "http://$addr:3000/api/dashboards/uid/vantage-slurm-job-logs" | python3 -c 'import json,sys; m=json.load(sys.stdin)["meta"]; assert m["folderUid"] in ("", None), m["folderUid"]' \
-  || { echo "the job logs dashboard is not in General"; exit 1; }
+# Without the team sync there is no owner team: the job logs board goes where
+# vdeployer files a cluster with no owner, and nothing sits at the root.
+g "http://$addr:3000/api/dashboards/uid/slurm-proof-job-logs" | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["meta"]["folderUid"] == "vantage-administrator", d["meta"]; assert d["dashboard"]["title"] == "proof - Job Logs", d["dashboard"]["title"]; assert not d["dashboard"].get("links"), d["dashboard"]["links"]' \
+  || { echo "the job logs dashboard is not in the Administrator folder"; exit 1; }
+g "http://$addr:3000/api/search?type=dash-db&limit=5000" | python3 -c 'import json,sys; root=[d["uid"] for d in json.load(sys.stdin) if not d.get("folderUid")]; assert not root, root' \
+  || { echo "a dashboard sits at the root (General)"; exit 1; }
 code=$(curl -s -o /dev/null -w '%{http_code}' -K "$cfg" "http://$addr:3000/api/orgs/name/Slurm%20job%20logs")
 [ "$code" = 404 ] || { echo "a Slurm job logs organization exists (HTTP $code)"; exit 1; }
 rm -f "$cfg"
@@ -241,6 +245,9 @@ got=$(res "${tokens[1]}" detected_field/slurm_partition/values '{service_name="s
 [ "$got" = "debug" ] || fail "alice's partition list from output lines: $got"
 echo "one organization; the admin reads every job, alice and bob only their own, no role refused; the dashboard lists come through the gate"
 
+step "the team sync on a real Grafana: vdeployer's folders, and the job panel the console embeds"
+"$here/prove_grafana_layout.sh" "$user" "$node" "$mon" "$port" "$key" "${tokens[0]}" "${tokens[1]}" || fail "the team sync's layout"
+
 step "an earlier release's job logs organization goes on the next apply"
 on "$mon" 'sudo bash -s' <<'OLD'
 set -euo pipefail
@@ -252,6 +259,29 @@ install -m 0640 -o root -g grafana /dev/null /etc/grafana/vantage-agents-orgs.en
 OLD
 
 step "turn job logs off: the Slurm settings apply, the collectors go"
+# An older version provisioned the job logs board into General from a provider
+# and directory of its own. Plant that, as an upgrade would find it: the apply
+# drops the provider and directory, and Grafana the board.
+on "$mon" 'sudo bash -s' <<'PLANT' || fail "could not plant the old job logs board"
+set -euo pipefail
+install -d -m 0755 -o root -g grafana /var/lib/vantage-agents-job-logs-dashboard
+printf '%s\n' '{"uid": "vantage-slurm-job-logs", "title": "Slurm job logs", "panels": [], "schemaVersion": 39}' >/var/lib/vantage-agents-job-logs-dashboard/slurm_job_logs.json
+cat >/etc/grafana/provisioning/dashboards/old-job-logs.yaml <<'YAML'
+apiVersion: 1
+providers:
+  - {name: vantage-job-logs, type: file, folder: "", disableDeletion: false, allowUiUpdates: false, options: {path: /var/lib/vantage-agents-job-logs-dashboard}}
+YAML
+systemctl restart grafana-server.service
+addr=$(ip -o route get 1.1.1.1 | sed -n 's/.* src \([^ ]*\).*/\1/p')
+cfg=$(mktemp); printf 'user = "admin:%s"\n' "$(cat /var/lib/terraform-vantage-agents/monitoring/grafana-admin-password)" >"$cfg"
+for _ in $(seq 60); do
+  [ "$(curl -s -o /dev/null -w '%{http_code}' -K "$cfg" "http://$addr:3000/api/dashboards/uid/vantage-slurm-job-logs")" = 200 ] && break
+  sleep 2
+done
+[ "$(curl -s -o /dev/null -w '%{http_code}' -K "$cfg" "http://$addr:3000/api/dashboards/uid/vantage-slurm-job-logs")" = 200 ]
+# The new version's provider file has no such provider; this one stands in for the old file.
+rm -f /etc/grafana/provisioning/dashboards/old-job-logs.yaml "$cfg"
+PLANT
 TF_VAR_collect_job_logs=false tf apply -auto-approve -input=false -no-color >"$here/observability/apply2.log" 2>&1 \
   || { tail -40 "$here/observability/apply2.log"; fail "the apply without job logs failed"; }
 on "$node" 'test ! -e /etc/systemd/system/vantage-relay-io.service && test ! -e /run/vantage-relay-io' || fail "the collector is still there"
@@ -266,7 +296,9 @@ addr=$(ip -o route get 1.1.1.1 | sed -n 's/.* src \([^ ]*\).*/\1/p')
 cfg=$(mktemp); printf 'user = "admin:%s"\n' "$(cat /var/lib/terraform-vantage-agents/monitoring/grafana-admin-password)" >"$cfg"
 c() { curl -s -o /dev/null -w '%{http_code}' -K "$cfg" "$@"; }
 [ "$(c "http://$addr:3000/api/datasources/uid/loki")" = 404 ] || { echo "the Loki data source is still there"; exit 1; }
-[ "$(c "http://$addr:3000/api/dashboards/uid/vantage-slurm-job-logs")" = 404 ] || { echo "the job logs dashboard is still there"; exit 1; }
+[ "$(c "http://$addr:3000/api/dashboards/uid/slurm-proof-job-logs")" = 404 ] || { echo "the job logs dashboard is still there"; exit 1; }
+[ ! -e /var/lib/vantage-agents-job-logs-dashboard ] || { echo "the old job logs dashboard directory is still there"; exit 1; }
+[ "$(c "http://$addr:3000/api/dashboards/uid/vantage-slurm-job-logs")" = 404 ] || { echo "the old General job logs dashboard is still there"; exit 1; }
 [ "$(c "http://$addr:3000/api/orgs/name/Slurm%20job%20logs")" = 404 ] || { echo "the old job logs organization is still there"; exit 1; }
 rm -f "$cfg"
 CHECK

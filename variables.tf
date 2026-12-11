@@ -376,13 +376,13 @@ variable "metering" {
 }
 
 variable "grafana_teams_sync" {
-  description = "With install_observability: mirror the cluster's Vantage teams into Grafana every minute (a team, its members and a folder of Slurm dashboards per Vantage team), and keep the Administrator folder to admins, as the charm does. Needs vantage_url."
+  description = "With install_observability: mirror the cluster's Vantage teams into Grafana every minute (a team, its members and a folder per Vantage team, the Slurm dashboards under the owner team's slurm/<cluster>, as vdeployer lays them out), and keep the Administrator folder to admins, as the charm does. Needs vantage_url."
   type        = bool
   default     = true
 }
 
 variable "grafana_owner_team" {
-  description = "The Vantage team whose Grafana folder holds the cluster's Slurm dashboards (v8x passes --team). Empty lets the sync pick it as the charm does."
+  description = "The Vantage team whose Grafana folder holds the cluster's Slurm dashboards, under slurm/<cluster> (v8x passes --team). Empty: a team named after the client id, else the cluster's only team; with several teams the boards go in the Administrator folder."
   type        = string
   default     = ""
 }
@@ -396,7 +396,7 @@ variable "grafana_version" {
 # ---- Job logs and job profiling ---------------------------------------------------------
 
 variable "collect_job_logs" {
-  description = "With install_observability: collect every job's output with Slurm 26.11's relay (RelayIOPlugin=relay_io/uds_json, RelayIODefaultEnabled=yes), a collector on each slurmd machine, and Loki on the monitoring machine. Grafana shows it in an organization of its own, \"Slurm job logs\", whose members are the Grafana admins only (grafana:admin): it holds every user's output. Needs Slurm 26.11 or newer. While a job is relayed, Slurm writes its output files as root, so disk quotas and ulimit -f do not apply to them."
+  description = "With install_observability: collect every job's output with Slurm 26.11's relay (RelayIOPlugin=relay_io/uds_json, RelayIODefaultEnabled=yes), a collector on each slurmd machine, and Loki on the monitoring machine. In Grafana, the cluster's Cluster Logging and Job Logs boards sit with its other boards, in the owner team's folder (Administrator without one): the owner team's members read their own jobs' output there, Grafana admins every job's. Needs Slurm 26.11 or newer. While a job is relayed, Slurm writes its output files as root, so disk quotas and ulimit -f do not apply to them."
   type        = bool
   default     = false
 }

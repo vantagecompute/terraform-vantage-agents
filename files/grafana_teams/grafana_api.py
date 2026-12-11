@@ -158,12 +158,37 @@ class GrafanaClient:
             page += 1
 
     def folder_has_contents(self, uid: str) -> bool:
-        """Whether anything (dashboard or folder) sits directly in folder ``uid``."""
+        """Whether anything (dashboard, folder or library panel) sits directly in folder ``uid``.
+
+        Search lists dashboards and folders only. Grafana deletes a folder's unused library panels
+        with it, so they count too. Alert rules make Grafana refuse the delete instead (see
+        :meth:`try_delete_folder`).
+        """
         _, body = self._http.request("GET", "/api/search", params={"folderUIDs": uid, "limit": 1})
-        return bool(body)
+        if body:
+            return True
+        _, body = self._http.request(
+            "GET", "/api/library-elements", params={"folderFilterUIDs": uid, "perPage": 1}
+        )
+        return bool(((body or {}).get("result") or {}).get("totalCount"))
 
     def delete_folder(self, uid: str) -> None:
         self._http.request("DELETE", f"/api/folders/{uid}", allow=(404,))
+
+    def try_delete_folder(self, uid: str) -> bool:
+        """Delete folder ``uid`` if Grafana lets us; False (logged) if it refuses.
+
+        Grafana refuses a folder holding alert rules (this never forces it); a refusal keeps the
+        folder rather than failing the whole pass, and the next pass tries again.
+        """
+        try:
+            self.delete_folder(uid)
+        except CredentialRejected:
+            raise
+        except HttpError as err:
+            logger.warning("grafana_teams: folder %s kept: Grafana refused to delete it: %s", uid, err)
+            return False
+        return True
 
     # -- dashboards -------------------------------------------------------------------------
 
@@ -188,6 +213,10 @@ class GrafanaClient:
                 "message": "vantage: published by the Grafana teams sync",
             },
         )
+
+    def dashboard_exists(self, uid: str) -> bool:
+        status, _ = self._http.request("GET", f"/api/dashboards/uid/{uid}", allow=(404,))
+        return status != 404
 
     def delete_dashboard(self, uid: str) -> None:
         self._http.request("DELETE", f"/api/dashboards/uid/{uid}", allow=(404,))

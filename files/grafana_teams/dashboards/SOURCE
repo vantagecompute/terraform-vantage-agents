@@ -1,2 +1,3 @@
-vdeployer 895d0f199: SlurmDashboardsComponent, exported by scripts/export-slurm-dashboards.py
-kinds: cluster-overview, partitions, nodes, jobs, scheduler, users-accounts, job-profiling
+vdeployer d07422e6f: SlurmDashboardsComponent + SlurmClusterLoggingDashboardComponent, exported by tools/export_slurm_dashboards.py
+kinds: cluster-overview, partitions, nodes, jobs, scheduler, users-accounts, job-profiling, cluster-logging
+job-logs.json is this module's own (per-user job output with Slurm field filters), not vdeployer's.
