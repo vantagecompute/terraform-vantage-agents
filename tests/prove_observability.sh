@@ -31,6 +31,26 @@ ls -d /opt/* /var/lib/terraform-vantage-agents 2>/dev/null | tr '\n' ' '; echo
 SNAP
 }
 
+# Ubuntu's daily upgrade must not change a machine between the snapshot and
+# the comparison (a VM restored from a snapshot runs its missed upgrade at
+# once, a new kernel included). The timers are stopped for the run only, which
+# changes no file the comparison reads, and an upgrade already running ends
+# first: it holds the apt lock the module needs too.
+hold_upgrades() {
+  # shellcheck disable=SC2016 # expanded on the machine, not here
+  on "$1" 'sudo systemctl stop apt-daily.timer apt-daily-upgrade.timer
+for i in $(seq 1 180); do
+  systemctl is-active -q apt-daily.service apt-daily-upgrade.service || exit 0
+  sleep 5
+done
+echo "an unattended upgrade still runs after 15 minutes" >&2; exit 1'
+}
+release_upgrades() { on "$1" 'sudo systemctl start apt-daily.timer apt-daily-upgrade.timer' || true; }
+step "hold Ubuntu's daily upgrades for the run"
+hold_upgrades "$node" || fail "the node's unattended upgrade did not finish"
+hold_upgrades "$mon" || fail "the monitoring machine's unattended upgrade did not finish"
+trap 'release_upgrades "$node"; release_upgrades "$mon"' EXIT
+
 step "prepare the Slurm machine"
 scp -P "$port" -i "$key" -o StrictHostKeyChecking=accept-new "$here/stub_cdn.py" "$here/prepare_slurm.sh" "$user@$node:"
 on "$node" "sudo bash prepare_slurm.sh $node" >/dev/null

@@ -287,6 +287,7 @@ Things to know:
 - While Slurm relays a job's output it writes the output files as root, so disk quotas and `ulimit -f` do not apply to them.
 - Slurm drops records when the collector cannot keep up; the module raises the node's datagram queue to 512.
 - `SerializerPlugins` must include `serializer/json`, or leave it unset. The apply checks both this and the Slurm version.
+- On a cluster run by the Vantage Slurm charms, slurmctld's charm re-reads slurm.conf, and a charm that does not know the `RelayIO*` keys blocks with "failed to render TLS into slurm.conf" (Slurm itself keeps running). Refresh `vantage-slurmctld` to a revision that knows them before turning job logs on, or set `collect_job_logs = false`.
 
 ## Shared storage
 

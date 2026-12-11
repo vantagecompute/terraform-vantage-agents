@@ -125,7 +125,16 @@ UNIT
     systemctl enable "$name.service"
   fi
   ;;
-*) exec sleep 3600 ;;
+*)
+  # vref-agent and the presence agent are timer-driven oneshots: one pass, then
+  # exit, as the real ones do. A oneshot that never exits stays "activating",
+  # and anything that restarts it (needrestart after an unattended upgrade)
+  # waits forever while holding the apt lock.
+  case "$name" in
+    vref-agent|cluster-presence-agent) exit 0 ;;
+  esac
+  exec sleep 3600
+  ;;
 esac
 """
 
