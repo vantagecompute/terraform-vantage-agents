@@ -93,9 +93,10 @@ for job, user, at in ((4242, "alice", 3000), (4343, "bob", 2000), (4444, None, 1
     for r in recs:
         s.sendto(json.dumps(r).encode(), "/run/vantage-relay-io/relay-io.sock")
 PY
-# loki TENANTS: the job lines Loki holds for those tenants, read on the monitoring machine.
+# loki TENANTS [QUERY]: what Loki holds for those tenants, read on the monitoring machine.
 loki() {
-  on "$mon" "curl -fsS -G -H 'X-Scope-OrgID: $1' http://127.0.0.1:3100/loki/api/v1/query_range --data-urlencode 'query={service_name=\"slurm-jobs\"}' --data-urlencode start=\$(( \$(date +%s) - 900 ))000000000"
+  local q=${2:-'{service_name="slurm-jobs"}'}
+  on "$mon" "curl -fsS -G -H 'X-Scope-OrgID: $1' http://127.0.0.1:3100/loki/api/v1/query_range --data-urlencode query@- --data-urlencode start=\$(( \$(date +%s) - 900 ))000000000" <<<"$q"
 }
 found=""
 for _ in $(seq 1 20); do
@@ -111,6 +112,10 @@ grep -q 'proof line from job 4242' <<<"$found" || fail "alice's tenant does not 
 grep -q 'job_end' <<<"$found" || fail "alice's tenant does not hold her job's events"
 grep -q 'job 4343\|job 4444' <<<"$found" && fail "alice's tenant holds another user's job"
 grep -q 'proof line from job 4444' <<<"$(loki slurm-_unattributed)" || fail "the job without a user is not in slurm-_unattributed"
+# The user is a stream label; the partition and account, which Slurm names
+# on job events only, are on the job's output lines too.
+found=$(loki slurm-alice '{service_name="slurm-jobs", slurm_component="job", slurm_user="alice"} | slurm_partition="debug" | slurm_account="proof"')
+grep -q 'proof line from job 4242' <<<"$found" || fail "alice's output line has no slurm_user label, or no partition and account"
 on "$mon" 'sudo ls /var/lib/vantage-log-tenants' | LC_ALL=C sort | tr '\n' ' ' | grep -qx 'slurm-_unattributed slurm-alice slurm-bob ' || fail "the tenant list is not slurm-alice, slurm-bob and slurm-_unattributed"
 on "$mon" 'sudo grep -rqv "^[A-Za-z0-9_.-]*$" /var/lib/vantage-log-tenants' && fail "the tenant list holds more than the names"
 echo "in Loki, each user's in their own tenant, with its metadata"
@@ -215,7 +220,26 @@ got=$(jobs_of "${tokens[1]}") || fail "alice could not query job logs"
 [ "$got" = "4242" ] || fail "alice reads jobs: $got"
 got=$(jobs_of "${tokens[2]}") || fail "bob could not query job logs"
 [ "$got" = "4343" ] || fail "bob reads jobs: $got"
-echo "one organization; the admin reads every job, alice and bob only their own, no role refused"
+# res TOKEN PATH: a Loki data source resource call through Grafana, as a dashboard variable makes it.
+res() {
+  if [ -n "${3:-}" ]; then
+    on "$node" "curl -fsS -G -H 'X-JWT-Assertion: $1' http://$mon:3000/api/datasources/uid/loki/resources/$2 --data-urlencode query@-" <<<"$3"
+  else
+    on "$node" "curl -fsS -H 'X-JWT-Assertion: $1' http://$mon:3000/api/datasources/uid/loki/resources/$2"
+  fi
+}
+values() { python3 -c 'import json, sys; d = json.load(sys.stdin); v = d.get("data", d.get("values")) or []; print(" ".join(sorted(str(x) for x in v)))'; }
+got=$(res "${tokens[0]}" label/slurm_user/values | values) || fail "the admin could not list users"
+[ "$got" = "_unattributed alice bob" ] || fail "the admin's user list: $got"
+got=$(res "${tokens[1]}" label/slurm_user/values | values) || fail "alice could not list users"
+[ "$got" = "alice" ] || fail "alice's user list: $got"
+got=$(res "${tokens[0]}" detected_field/slurm_job_id/values '{service_name="slurm-jobs"}' | values) || fail "the admin could not list job ids"
+[ "$got" = "4242 4343 4444" ] || fail "the admin's job id list: $got"
+got=$(res "${tokens[1]}" detected_field/slurm_job_id/values '{service_name="slurm-jobs"}' | values) || fail "alice could not list job ids"
+[ "$got" = "4242" ] || fail "alice's job id list: $got"
+got=$(res "${tokens[1]}" detected_field/slurm_partition/values '{service_name="slurm-jobs", slurm_component="job"}' | values) || fail "alice could not list partitions"
+[ "$got" = "debug" ] || fail "alice's partition list from output lines: $got"
+echo "one organization; the admin reads every job, alice and bob only their own, no role refused; the dashboard lists come through the gate"
 
 step "an earlier release's job logs organization goes on the next apply"
 on "$mon" 'sudo bash -s' <<'OLD'

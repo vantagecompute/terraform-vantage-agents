@@ -278,7 +278,7 @@ With `collect_job_logs = true` (Slurm 26.11 or newer), every job's output goes t
 
 1. Slurm's relay plugin (`RelayIOPlugin=relay_io/uds_json`, `RelayIODefaultEnabled=yes`) sends each line of a job's output and each job and step start and end, as JSON, to a socket on its compute node (`/run/vantage-relay-io/relay-io.sock`). The job's output files are written as before.
 2. A collector on each `slurmd` machine (Vector, as root with no capabilities, as Slurm requires of the socket's owner) forwards them to a receiver on the monitoring machine (port 9880, basic auth), buffering on disk while it is away.
-3. The receiver writes them to Loki (`127.0.0.1:3100`, kept `job_log_retention_days`), in a tenant named after the job's Slurm user (`slurm-<user>`), labelled `cluster`, `node`, `slurm_component` (`job` for output, `job_event` for starts and ends) and `slurm_stream`, with `slurm_job_id`, `slurm_user`, `slurm_step`, `slurm_task` and, on job events, `slurm_partition` and `slurm_account` as structured metadata.
+3. The receiver writes them to Loki (`127.0.0.1:3100`, kept `job_log_retention_days`), in a tenant named after the job's Slurm user (`slurm-<user>`). Stream labels: `service_name` (`slurm-jobs`), `cluster`, `node`, `slurm_component` (`job` for output, `job_event` for starts and ends), `slurm_stream` and `slurm_user`. Structured metadata: `slurm_job_id`, `slurm_sluid`, `slurm_step`, `slurm_task`, `slurm_partition` and `slurm_account`. Slurm names the partition and account on job events only; the receiver copies them onto the job's output lines.
 
 Each user reads the output of their own jobs, and Grafana admins (`grafana:admin`) read every job's. The Loki data source and the **Slurm Job Logs** dashboard are in Grafana's main organization, in the General folder, for everyone who can sign in.
 
@@ -288,6 +288,19 @@ Grafana cannot keep a data source from some members of an organization, so the c
 - An organization Admin reads every tenant. Anyone else reads only `slurm-<their Grafana login>`, and the login is their Slurm user: both come from the Vantage token's `preferred_username`.
 - The gate passes on only Loki's read API. Anything else is refused: a request without a valid token, pushes, deletes, rules and live tail.
 - A record without a user (or with a name Loki cannot take) goes to the `slurm-_unattributed` tenant, which only admins read. The receiver lists the tenants in `/var/lib/vantage-log-tenants`, names only, for the gate.
+
+### Filtering job logs
+
+The stream labels are in the query builder's **Label filters** list. The structured metadata fields are not: Grafana fills that list from Loki's label index, which holds stream labels only. Filter on them after the selector instead, with any of:
+
+- In the builder, **Operations > Label filters > Label filter expression**, for example `slurm_job_id` `=` `4242`.
+- In code mode, `{service_name="slurm-jobs"} | slurm_job_id="4242" | slurm_partition="gpu"`. After the `|`, Grafana suggests the field names it finds in recent lines.
+- In a log line's details, the filter buttons next to a field.
+- On a dashboard, a Query variable on the `loki` data source with query type **Detected field values**, a field such as `slurm_job_id`, and a stream selector such as `{service_name="slurm-jobs"}`; then `| slurm_job_id=~"$job"` in the panels. The values come from recent lines, so a rare value may be missing from the list; give "All" the custom value `.*`, which also passes lines without the field. Stream labels use **Label values** instead. The Slurm Job Logs dashboard does both.
+
+The per-job fields stay structured metadata on purpose: as labels, every job would make new Loki streams, and a large array job would hit Loki's limit of 5000 active streams per tenant, after which Loki drops lines. `slurm_user` costs nothing as a label, as each tenant holds one user. A field filter reads every line of the streams the selector picks, so narrow the selector (`slurm_component`, `node`, `slurm_user`) and the time range first.
+
+The receiver keeps a job's partition and account in memory from its `job_start`. After the receiver restarts, the output of jobs already running carries neither until they are requeued. A record whose user cannot be a tenant name keeps the name as `slurm_user_unmapped`, in `slurm-_unattributed`.
 
 An earlier release kept job logs in a Grafana organization of their own, **Slurm job logs**. The next apply removes that organization, its timer and `/etc/grafana/vantage-agents-orgs.env`. Logs written before tenants were switched on stay in Loki's default tenant (`fake`), which admins keep reading until they expire.
 

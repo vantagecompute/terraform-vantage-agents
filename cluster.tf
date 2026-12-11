@@ -187,9 +187,10 @@ locals {
       }] : [],
       # Through the gate, never Loki itself: the gate picks the tenants.
       var.collect_job_logs ? [{
-        name     = "loki", uid = "loki", type = "loki", access = "proxy"
-        url      = "http://127.0.0.1:${local.loki_gate_port}", isDefault = false, editable = false
-        jsonData = { maxLines = 5000 }
+        name = "loki", uid = "loki", type = "loki", access = "proxy"
+        url  = "http://127.0.0.1:${local.loki_gate_port}", isDefault = false, editable = false
+        # The gate refuses Loki's ruler API: no data-source-managed alerts.
+        jsonData = { maxLines = 5000, manageAlerts = false }
       }] : [],
     )
     # A feature switched off takes its data source with it: Grafana keeps one
@@ -266,6 +267,15 @@ locals {
         drop_on_error = true
         source        = file("${path.module}/files/vector/receiver.vrl")
       }
+      # A job's partition and account onto its output lines.
+      jobs = {
+        type    = "lua"
+        version = "2"
+        inputs  = ["shape"]
+        source  = file("${path.module}/files/vector/receiver_jobs.lua")
+        hooks   = { init = "init", process = "process" }
+        timers  = [{ interval_seconds = 60, handler = "forget" }]
+      }
       # The name of each tenant, the first time it comes by, for the gate's
       # list of what an admin reads. Only the name: never a job's output.
       tenant_names = {
@@ -289,7 +299,7 @@ locals {
       }
       loki = {
         type     = "loki"
-        inputs   = ["shape"]
+        inputs   = ["jobs"]
         endpoint = "http://127.0.0.1:3100"
         # A fixed prefix: Vector refuses a template made of event fields alone.
         tenant_id = "slurm-{{ tenant_user }}"
@@ -300,6 +310,8 @@ locals {
           node            = "{{ node }}"
           slurm_component = "{{ component }}"
           slurm_stream    = "{{ stream }}"
+          # One value per tenant: no more streams than without it.
+          slurm_user = "{{ tenant_user }}"
         }
         # Each field the record has, as slurm_<name>; an absent one is left out.
         structured_metadata = { "slurm_*" = "{{ meta }}" }
