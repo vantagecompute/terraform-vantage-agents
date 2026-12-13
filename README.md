@@ -439,3 +439,36 @@ For questions, support, or to report issues, please contact:
 
 - GitHub Issues: https://github.com/vantagecompute/terraform-vantage-agents/issues
 - Email: support@vantagecompute.com
+
+### LDAP Grafana reconciler on the monitoring host
+
+With `install_observability = true` and `grafana_teams_sync = true`, set
+`grafana_reconciler_mode = "plan"` to stage the Go reconciler. The default
+`off` keeps the existing Python writer. The monitoring machine needs HTTPS
+access to the artifact CDN and Keycloak, and LDAPS access to `ldap_url`.
+The installer uses the cluster client, the organization's SSSD binder and
+Grafana's local service account. The artifact pin is
+`grafana_reconciler_version = "0.1.1"`.
+
+Specify `grafana_owner_team` if ownership is ambiguous. The Go catalog needs
+a team UUID, so it stops export instead of using the Administrator fallback.
+After applying plan mode, review the proposed changes on the monitoring host.
+
+```sh
+sudo sh -c 'cd /var/lib/vantage-grafana-teams && /usr/bin/vantage-grafana-reconciler plan --config /etc/vantage/grafana-reconciler/config.yaml'
+```
+
+Use one writer per Grafana organization. Check all deletions. Managed boards
+absent from the inventory can be deleted even with team pruning disabled.
+Set `grafana_reconciler_mode = "apply"` and reapply Terraform to hand over.
+The Python timer still updates metering rules, rotates the service token,
+exports the team-owned catalog and starts the Go service after validation,
+including after boot. InfluxDB adds Job Profiling and Loki adds Cluster
+Logging and Job Logs. Inspect both services with
+`journalctl -u vantage-grafana-teams -u vantage-grafana-reconciler`.
+
+Leave `grafana_reconciler_prune = false` until the LDAP binder sees the full
+root, children, team references and memberships. Returning to `plan` or
+`off` stops Go before resuming Python's original pruning policy. Rollback
+does not recover deleted dashboards. Destroy removes the installed files
+when uninstall on destroy is enabled.

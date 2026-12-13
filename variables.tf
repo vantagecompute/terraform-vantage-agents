@@ -541,3 +541,29 @@ variable "slurm_user" {
     error_message = "slurm_user must be a user name other than root: the agents sign their Slurm tokens for it and refuse root."
   }
 }
+
+variable "grafana_reconciler_mode" {
+  description = "On the monitoring host, keep Python alone (off), prepare the LDAP reconciler for read-only review (plan), or hand Grafana writes to Go (apply)."
+  type        = string
+  default     = "off"
+  validation {
+    condition     = contains(["off", "plan", "apply"], var.grafana_reconciler_mode)
+    error_message = "Choose off, plan or apply."
+  }
+}
+
+variable "grafana_reconciler_prune" {
+  description = "Allow the LDAP reconciler to prune removed members and teams."
+  type        = bool
+  default     = false
+}
+
+variable "grafana_reconciler_version" {
+  description = "Artifact release for the standalone Grafana reconciler."
+  type        = string
+  default     = "0.1.1"
+  validation {
+    condition     = can(regex("^(latest|[0-9]+[.][0-9]+([.][0-9]+)?)$", var.grafana_reconciler_version))
+    error_message = "Use a version, release line or latest."
+  }
+}

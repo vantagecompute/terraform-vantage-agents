@@ -500,6 +500,49 @@ retire_log_org() {
   fi
 }
 
+# The timer starts the Go service only after exporting a valid catalog. Stop
+# both writers before changing mode, including when returning to Python.
+setup_reconciler() {
+  local name=vantage-grafana-reconciler dir=/etc/vantage/grafana-reconciler
+  local state=/var/lib/vantage-grafana-teams
+  if [ "$GRAFANA_RECONCILER_MODE" = off ] && [ ! -e "$STATE/reconciler" ] && [ "$TEAMS_SYNC" = true ]; then
+    return
+  fi
+  if [ "$GRAFANA_RECONCILER_MODE" != off ]; then
+    if [ ! -e "$STATE/reconciler" ] && { [ -e "/usr/bin/$name" ] || systemctl cat "$name.service" >/dev/null 2>&1 || [ -e "$dir" ]; }; then
+      die "Refusing to replace an existing $name installation."
+    fi
+    get_token
+    fetch_binary "$name" "$GRAFANA_RECONCILER_VERSION" grafana_reconciler_version
+  fi
+  if [ -e /etc/systemd/system/vantage-grafana-teams.timer ]; then
+    systemctl disable --now vantage-grafana-teams.timer
+    systemctl stop vantage-grafana-teams.service
+  fi
+  if [ -e "$STATE/reconciler" ] && [ -e "/etc/systemd/system/$name.service" ]; then
+    systemctl stop "$name.service"
+  fi
+  if [ "$GRAFANA_RECONCILER_MODE" = off ]; then
+    if [ -e "$STATE/reconciler" ]; then
+      rm -f "$state/password" "$state/loaded-token"
+    fi
+    return
+  fi
+  touch "$STATE/reconciler"
+  install -d -m 0755 "$dir"
+  install -d -m 0700 "$state"
+  note_path "$dir"
+  note_path "$state"
+  note_path "/usr/bin/$name"
+  note_path "$STAGING_DIR/$name"
+  install_file "$STAGED" "/usr/bin/$name" 0755 root root
+  record_lock "$name" "$GRAFANA_RECONCILER_VERSION" "$SHA"
+  install_file "$HERE/ldap-password" "$state/password" 0600 root root
+  install_file "$(with_addr reconciler.json)" "$dir/config.yaml" 0644 root root
+  unit_noted "$STATE" "$HERE/$name.service" "/etc/systemd/system/$name.service"
+  systemctl daemon-reload
+}
+
 setup_teams_sync() {
   local dir=/opt/vantage-grafana-teams env=/etc/vantage/grafana-teams/env
   # Nothing here is Grafana's: no restart of it.
@@ -528,8 +571,10 @@ setup_teams_sync() {
   systemctl daemon-reload
   # The first pass now: a failure is the API's or a team's, and is in the journal;
   # the timer retries every minute.
-  systemctl start vantage-grafana-teams.service \
-    || say "the first Grafana team sync failed (journalctl -u vantage-grafana-teams); it runs again every minute"
+  if ! systemctl start vantage-grafana-teams.service; then
+    [ "$GRAFANA_RECONCILER_MODE" = off ] || die "Inventory export failed. Check journalctl -u vantage-grafana-teams."
+    say "the first Grafana team sync failed (journalctl -u vantage-grafana-teams); it runs again every minute"
+  fi
 }
 
 # ---- Run --------------------------------------------------------------------------
@@ -556,12 +601,7 @@ if [ "$JOB_PROFILING" = true ]; then
 else
   switched_off influxdb.service
 fi
-# Off, the sync stops before Grafana's provisioning changes: a pass running
-# meanwhile would publish boards the provisioned files now hold. Stopping the
-# oneshot service waits for a running pass to end.
-if [ "$TEAMS_SYNC" != true ]; then
-  switched_off vantage-grafana-teams.timer vantage-grafana-teams.service
-fi
+setup_reconciler
 setup_grafana
 retire_log_org
 if [ "$COLLECT_JOB_LOGS" = true ]; then

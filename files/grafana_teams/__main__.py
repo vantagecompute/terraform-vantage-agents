@@ -21,12 +21,13 @@ from __future__ import annotations
 import json
 import logging
 import os
+import subprocess
 import sys
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
-from grafana_teams import account_teams
+from grafana_teams import account_teams, standalone
 from grafana_teams.grafana_api import GrafanaClient
 from grafana_teams.http import CredentialRejected, Http, HttpError
 from grafana_teams.prune import AbsenceTracker, prune_removed_teams
@@ -53,11 +54,13 @@ class Config:
     prom_reload_url: str | None = None
     # The team whose folder holds the Slurm boards (grafana-owner-team). Unset, it is inferred.
     owner_team: str = ""
+    mode: str = "off"
 
     @classmethod
     def from_env(cls, env: dict[str, str]) -> Config:
         """Read ``GRAFANA_TEAMS_*``; a missing value raises ``KeyError`` naming it."""
         return cls(
+            mode=env.get("GRAFANA_TEAMS_RECONCILER_MODE", "off"),
             grafana_url=env["GRAFANA_TEAMS_GRAFANA_URL"],
             token_url=env["GRAFANA_TEAMS_TOKEN_URL"],
             graphql_url=env["GRAFANA_TEAMS_GRAPHQL_URL"],
@@ -105,7 +108,16 @@ def tick(cfg: Config) -> dict:
     if cfg.prom_rules_file:
         rules_changed = account_teams.write_rules(cfg.prom_rules_file, teams, cfg.prom_reload_url)
 
+    if cfg.mode not in ("plan", "apply", "off"):
+        raise ValueError("unknown Grafana reconciler mode")
     token = _service_account_token(cfg)
+    if cfg.mode == "apply":
+        try:
+            count = standalone.publish(cfg, GrafanaClient(Http(cfg.grafana_url, bearer=token)), teams)
+        except CredentialRejected:
+            count = standalone.publish(cfg, GrafanaClient(Http(cfg.grafana_url, bearer=_mint_token(cfg))), teams)
+        return {"exported": count, "account_team_rules_changed": rules_changed}
+
     try:
         grafana = GrafanaClient(Http(cfg.grafana_url, bearer=token))
         result = reconcile_teams(grafana, teams)
@@ -117,6 +129,8 @@ def tick(cfg: Config) -> dict:
     dashboards = publish_slurm_dashboards(grafana, teams, cfg.client_id, cfg.owner_team)
     restrict_admin_folder(grafana)
     pruned = prune_removed_teams(grafana, teams, AbsenceTracker(cfg.state_dir / "absent.json"))
+    if cfg.mode == "plan":
+        standalone.publish(cfg, grafana, teams)
     return {
         "teams": len(teams),
         **asdict(result),
@@ -138,7 +152,7 @@ def main(env: dict[str, str] | None = None) -> int:
     now = datetime.now(UTC).isoformat(timespec="seconds")
     try:
         summary = tick(cfg)
-    except (TeamsUnavailable, HttpError, OSError, RuntimeError, ValueError) as err:
+    except (subprocess.CalledProcessError, TeamsUnavailable, HttpError, OSError, RuntimeError, ValueError) as err:
         logger.error("grafana_teams: tick failed: %s", err)
         _write_private(cfg.state_dir / "last-result.json", json.dumps({"ok": False, "at": now, "error": str(err)}))
         return 1

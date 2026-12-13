@@ -10,6 +10,11 @@ output "installed_components" {
 }
 
 output "cluster_components" {
+  precondition {
+    condition     = var.grafana_reconciler_mode == "off" || (var.install_observability && var.grafana_teams_sync && startswith(var.ldap_url, "ldaps://"))
+    error_message = "The Grafana reconciler requires install_observability, grafana_teams_sync and an ldaps:// endpoint."
+  }
+
   description = "What the module installed on each of the cluster's machines (cluster_hosts, monitoring_host, nfs_server_host), by address. SSSD on host alone shows as \"primary\"."
   value = {
     for h in distinct([for k, i in local.instances : k == "sssd@primary" ? "primary" : i.host]) : h => sort([

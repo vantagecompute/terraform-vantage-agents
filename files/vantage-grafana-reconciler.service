@@ -1,0 +1,16 @@
+[Unit]
+Description=Vantage LDAP team and dashboard reconciliation
+After=grafana-server.service network-online.target
+
+[Service]
+DynamicUser=yes
+LoadCredential=token:/var/lib/vantage-grafana-teams/token
+LoadCredential=password:/var/lib/vantage-grafana-teams/password
+WorkingDirectory=%d
+ExecStart=/usr/bin/vantage-grafana-reconciler run --config /etc/vantage/grafana-reconciler/config.yaml
+Restart=on-failure
+RestartSec=15
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes

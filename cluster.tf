@@ -392,6 +392,7 @@ locals {
     GRAFANA_TEAMS_STATE_DIR=/var/lib/vantage-grafana-teams
     GRAFANA_TEAMS_PROM_RULES_FILE=/etc/prometheus/rules/vantage-slurm-account-teams.yml
     GRAFANA_TEAMS_PROM_RELOAD_URL=http://127.0.0.1:9090/-/reload
+    GRAFANA_TEAMS_RECONCILER_MODE=${var.grafana_reconciler_mode}
     GRAFANA_TEAMS_OWNER_TEAM=${var.grafana_owner_team}
   EOT
 
@@ -465,29 +466,35 @@ locals {
     monitoring = {
       script = "monitoring.sh"
       env = merge(local.vector_env, {
-        CLIENT_SECRET            = var.client_secret
-        PROMETHEUS_VERSION       = local.prometheus_version
-        PROMETHEUS_URL           = local.prometheus_url
-        PROMETHEUS_SHA256        = local.prometheus_sha256
-        PROMETHEUS_RETENTION     = "${var.metrics_retention_days}d"
-        LOKI_VERSION             = local.loki_version
-        LOKI_URL                 = local.loki_url
-        LOKI_SHA256              = local.loki_sha256
-        INFLUXDB_VERSION         = local.influxdb_version
-        INFLUXDB_URL             = local.influxdb_url
-        INFLUXDB_SHA256          = local.influxdb_sha256
-        INFLUX_DATABASE          = local.influx_db
-        INFLUX_SLURM_PASSWORD    = local.influx_slurm_password
-        INFLUX_GRAFANA_PASSWORD  = local.influx_grafana_password
-        PROFILING_RETENTION_DAYS = tostring(var.job_profiling_retention_days)
-        GRAFANA_VERSION          = var.grafana_version
-        COLLECT_JOB_LOGS         = tostring(var.collect_job_logs)
-        LOKI_GATE_PORT           = tostring(local.loki_gate_port)
-        LOG_TENANTS_DIR          = local.log_tenants_dir
-        OLD_JOB_LOGS_DIR         = local.old_job_logs_dashboard_dir
-        JOB_PROFILING            = tostring(var.job_profiling)
-        METERING                 = tostring(var.metering)
-        TEAMS_SYNC               = tostring(var.grafana_teams_sync)
+        CLIENT_SECRET              = var.client_secret
+        PROMETHEUS_VERSION         = local.prometheus_version
+        PROMETHEUS_URL             = local.prometheus_url
+        PROMETHEUS_SHA256          = local.prometheus_sha256
+        PROMETHEUS_RETENTION       = "${var.metrics_retention_days}d"
+        LOKI_VERSION               = local.loki_version
+        LOKI_URL                   = local.loki_url
+        LOKI_SHA256                = local.loki_sha256
+        INFLUXDB_VERSION           = local.influxdb_version
+        INFLUXDB_URL               = local.influxdb_url
+        INFLUXDB_SHA256            = local.influxdb_sha256
+        INFLUX_DATABASE            = local.influx_db
+        INFLUX_SLURM_PASSWORD      = local.influx_slurm_password
+        INFLUX_GRAFANA_PASSWORD    = local.influx_grafana_password
+        PROFILING_RETENTION_DAYS   = tostring(var.job_profiling_retention_days)
+        GRAFANA_VERSION            = var.grafana_version
+        COLLECT_JOB_LOGS           = tostring(var.collect_job_logs)
+        LOKI_GATE_PORT             = tostring(local.loki_gate_port)
+        LOG_TENANTS_DIR            = local.log_tenants_dir
+        OLD_JOB_LOGS_DIR           = local.old_job_logs_dashboard_dir
+        JOB_PROFILING              = tostring(var.job_profiling)
+        METERING                   = tostring(var.metering)
+        TEAMS_SYNC                 = tostring(var.grafana_teams_sync)
+        GRAFANA_RECONCILER_MODE    = var.grafana_reconciler_mode
+        GRAFANA_RECONCILER_VERSION = var.grafana_reconciler_version
+        ARTIFACTS_URL              = var.artifacts_url
+        CLIENT_ID                  = var.client_id
+        OIDC_ISSUER                = local.oidc_issuer
+        TOKEN_PATH                 = local.token_path
       })
       files = merge(
         {
@@ -503,6 +510,24 @@ locals {
           "loki_gate.py"      = file("${path.module}/files/loki_gate.py")
         } : {},
         var.job_profiling ? { "influxdb.conf" = local.influxdb_conf } : {},
+        var.grafana_reconciler_mode != "off" ? {
+          "vantage-grafana-reconciler.service" = file("${path.module}/files/vantage-grafana-reconciler.service")
+          "ldap-password"                      = var.ldap_bind_password
+          "reconciler.json" = jsonencode({
+            apiVersion = "vantage.io/v1alpha1"
+            kind       = "GrafanaReconcilerConfig"
+            grafana    = { url = "http://@ADDR@:3000", target = "on-prem", tokenFile = "token" }
+            ldap = {
+              url            = var.ldap_url
+              organizationDN = local.sssd_search_base
+              bindDN         = local.sssd_bind_dn
+              passwordFile   = "password"
+              clusterIDs     = [var.client_id]
+            }
+            dashboards = { sources = [{ type = "filesystem", directory = "/etc/vantage/grafana-reconciler/dashboards" }] }
+            sync       = { pruneMembers = var.grafana_reconciler_prune, pruneRemovedTeams = var.grafana_reconciler_prune }
+          })
+        } : {},
         var.grafana_teams_sync ? merge(
           { "grafana-teams.env" = local.grafana_teams_env },
           # What monitoring.sh installs: never a __pycache__ a local test run left.

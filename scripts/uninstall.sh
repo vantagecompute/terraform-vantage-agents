@@ -675,7 +675,11 @@ uninstall_monitoring() {
   [ "$(cat "$state/grafana-apt/packages" 2>/dev/null)" = grafana ] && grafana_ours=1
   [ "$(cat "$state/influx/packages" 2>/dev/null)" = influxdb ] && influx_ours=1
   # vantage-grafana-log-org: an earlier release's, on a machine this release never ran on.
-  disable_units vantage-grafana-teams.timer vantage-grafana-log-org.timer vantage-loki-gate.service
+  disable_units vantage-grafana-teams.timer vantage-grafana-teams.service vantage-grafana-log-org.timer vantage-loki-gate.service
+  if [ -e "$state/reconciler" ]; then
+    disable_units vantage-grafana-reconciler.service
+    drop_lock_line vantage-grafana-reconciler
+  fi
   [ "$grafana_ours" = 1 ] || grafana_site_cleanup "$state"
   remove_noted "$state"
   # The drop-in directory, when nothing of the site's is in it.
