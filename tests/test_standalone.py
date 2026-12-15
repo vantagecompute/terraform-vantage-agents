@@ -21,13 +21,21 @@ class TestHandoff(unittest.TestCase):
     def test_inventory(self):
         files = standalone.inventory(self.grafana, [self.team], "cluster", "BAR")
         entries = json.loads(files["inventory.yaml"])["dashboards"]
-        self.assertEqual(len(entries), 9)
+        self.assertEqual(len(entries), 12)
         self.assertEqual(entries[0]["folder"], ["slurm", "cluster"])
         self.assertEqual(entries[0]["teamID"], self.team.id)
         self.grafana.datasource_exists.return_value = False
-        self.assertEqual(len(standalone.inventory(self.grafana, [self.team], "cluster", "")), 7)
+        self.assertEqual(len(standalone.inventory(self.grafana, [self.team], "cluster", "")), 8)
         with self.assertRaises(ValueError):
             standalone.inventory(self.grafana, [self.team], "cluster", "wrong")
+
+    def test_a_uid_too_long_is_left_out(self):
+        # 16 characters: slurm-<name>-jobs-user-activity is 41, every other uid fits.
+        files = standalone.inventory(self.grafana, [self.team], "charmed-hpc-mikr", "")
+        uids = {json.loads(files[e["file"]])["uid"] for e in json.loads(files["inventory.yaml"])["dashboards"]}
+        self.assertEqual(len(uids), 11)
+        self.assertNotIn("slurm-charmed-hpc-mikr-jobs-user-activity", uids)
+        self.assertIn("slurm-charmed-hpc-mikr-cluster-overview", uids)
 
     def test_apply_and_rotation(self):
         with (
@@ -53,7 +61,7 @@ class TestHandoff(unittest.TestCase):
             )
             token = Path(tmp) / "token"
             token.write_text("test")
-            self.assertEqual(entry.tick(cfg)["exported"], 9)
+            self.assertEqual(entry.tick(cfg)["exported"], 12)
             rules.assert_called_once()
             writer.assert_not_called()
             run.assert_any_call(["systemctl", "start", standalone.SERVICE], check=True)
