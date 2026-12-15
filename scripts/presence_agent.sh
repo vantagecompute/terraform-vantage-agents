@@ -8,7 +8,9 @@
 preflight
 get_token
 
-fetch_binary cluster-presence-agent "$PRESENCE_AGENT_VERSION"
+remember_origin cluster-presence-agent cluster-presence-agent.timer cluster-presence-agent.service
+keep_image_settings cluster-presence-agent "$PRESENCE_DIR/env"
+fetch_binary cluster-presence-agent "$PRESENCE_AGENT_VERSION" presence_agent_version
 if [ "$NEEDS_INSTALL" = 1 ]; then
   say "installing cluster-presence-agent"
   "$STAGED" systemd-setup

@@ -23,6 +23,13 @@ systemctl enable --now vref-agent-slurm-token.timer
 # A stand-in for the bundle of a cluster whose Slurm TLS has its own authority.
 install -m 0644 <(printf -- '-----BEGIN CERTIFICATE-----\nnot a real certificate\n-----END CERTIFICATE-----\n') /etc/slurm/tls-ca.crt
 
+# What the node looked like before the module, for verify_uninstall.sh to
+# compare with after terraform destroy.
+install -d -m 0700 /root/vantage-agents-before
+cp -p /etc/nsswitch.conf /root/vantage-agents-before/nsswitch.conf
+dpkg-query -W -f='${Package}\t${Status}\n' | awk -F'\t' '$2 == "install ok installed" {print $1}' | sort >/root/vantage-agents-before/packages
+if grep -qs pam_mkhomedir /etc/pam.d/common-session; then echo enabled; else echo disabled; fi >/root/vantage-agents-before/mkhomedir
+
 install -m 0755 "$(dirname "$0")/stub_cdn.py" /usr/local/bin/stub_cdn.py
 cat >/etc/systemd/system/stub-cdn.service <<'UNIT'
 [Unit]

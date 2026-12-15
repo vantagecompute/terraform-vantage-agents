@@ -13,3 +13,4 @@ jobs:
       - run: terraform init -backend=false -input=false
       - run: terraform validate
       - run: shellcheck scripts/*.sh tests/*.sh
+      - run: python3 -I tests/test_standalone.py
