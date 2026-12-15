@@ -1,0 +1,284 @@
+{
+  "description": "Output of Slurm jobs, relayed by Slurm's relay_io plugin. Each user sees their own jobs; Grafana admins see every user's. Job, partition and account lists come from recent lines; type a value to filter on one the list does not show.",
+  "links": [
+    {
+      "asDropdown": false,
+      "icon": "doc",
+      "includeVars": false,
+      "keepTime": true,
+      "tags": [],
+      "targetBlank": false,
+      "title": "Cluster Logs",
+      "tooltip": "This cluster's logs, from Loki",
+      "type": "link",
+      "url": "/d/slurm-__CLUSTER__-cluster-logging"
+    }
+  ],
+  "panels": [
+    {
+      "datasource": {
+        "type": "loki",
+        "uid": "loki"
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 24,
+        "x": 0,
+        "y": 0
+      },
+      "id": 1,
+      "targets": [
+        {
+          "datasource": {
+            "type": "loki",
+            "uid": "loki"
+          },
+          "expr": "sum by (slurm_job_id, slurm_user) (count_over_time({service_name=\"slurm-jobs\", slurm_component=\"job\", node=~\"$node\", slurm_user=~\"$user\"} | slurm_job_id=~\"$job\" | slurm_partition=~\"$partition\" | slurm_account=~\"$account\" [$__auto]))",
+          "legendFormat": "job {{slurm_job_id}} ({{slurm_user}})",
+          "refId": "A"
+        }
+      ],
+      "title": "Log lines by job",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "loki",
+        "uid": "loki"
+      },
+      "gridPos": {
+        "h": 16,
+        "w": 24,
+        "x": 0,
+        "y": 7
+      },
+      "id": 2,
+      "options": {
+        "dedupStrategy": "none",
+        "enableLogDetails": true,
+        "prettifyLogMessage": false,
+        "showTime": true,
+        "sortOrder": "Ascending",
+        "wrapLogMessage": true
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "loki",
+            "uid": "loki"
+          },
+          "expr": "{service_name=\"slurm-jobs\", slurm_component=\"job\", node=~\"$node\", slurm_user=~\"$user\"} | slurm_job_id=~\"$job\" | slurm_partition=~\"$partition\" | slurm_account=~\"$account\"",
+          "queryType": "range",
+          "refId": "A"
+        }
+      ],
+      "title": "Job output",
+      "type": "logs"
+    },
+    {
+      "datasource": {
+        "type": "loki",
+        "uid": "loki"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 24,
+        "x": 0,
+        "y": 23
+      },
+      "id": 3,
+      "options": {
+        "dedupStrategy": "none",
+        "enableLogDetails": true,
+        "prettifyLogMessage": false,
+        "showTime": true,
+        "sortOrder": "Ascending",
+        "wrapLogMessage": true
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "loki",
+            "uid": "loki"
+          },
+          "expr": "{service_name=\"slurm-jobs\", slurm_component=\"job\", slurm_stream=\"stderr\", node=~\"$node\", slurm_user=~\"$user\"} | slurm_job_id=~\"$job\" | slurm_partition=~\"$partition\" | slurm_account=~\"$account\"",
+          "queryType": "range",
+          "refId": "A"
+        }
+      ],
+      "title": "Standard error",
+      "type": "logs"
+    },
+    {
+      "datasource": {
+        "type": "loki",
+        "uid": "loki"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 24,
+        "x": 0,
+        "y": 31
+      },
+      "id": 4,
+      "options": {
+        "dedupStrategy": "none",
+        "enableLogDetails": true,
+        "prettifyLogMessage": false,
+        "showTime": true,
+        "sortOrder": "Ascending",
+        "wrapLogMessage": true
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "loki",
+            "uid": "loki"
+          },
+          "expr": "{service_name=\"slurm-jobs\", slurm_component=\"job_event\", node=~\"$node\", slurm_user=~\"$user\"} | slurm_job_id=~\"$job\" | slurm_partition=~\"$partition\" | slurm_account=~\"$account\"",
+          "queryType": "range",
+          "refId": "A"
+        }
+      ],
+      "title": "Job and step events",
+      "type": "logs"
+    }
+  ],
+  "schemaVersion": 39,
+  "tags": [
+    "slurm",
+    "logging",
+    "loki",
+    "jobs"
+  ],
+  "templating": {
+    "list": [
+      {
+        "allValue": ".*",
+        "current": {
+          "text": "All",
+          "value": "$__all"
+        },
+        "datasource": {
+          "type": "loki",
+          "uid": "loki"
+        },
+        "includeAll": true,
+        "label": "User",
+        "multi": true,
+        "name": "user",
+        "query": {
+          "label": "slurm_user",
+          "refId": "LokiVariableQueryEditor-VariableQuery",
+          "stream": "{service_name=\"slurm-jobs\"}",
+          "type": 1
+        },
+        "refresh": 2,
+        "sort": 1,
+        "type": "query"
+      },
+      {
+        "allValue": ".+",
+        "current": {
+          "text": "All",
+          "value": "$__all"
+        },
+        "datasource": {
+          "type": "loki",
+          "uid": "loki"
+        },
+        "includeAll": true,
+        "label": "Node",
+        "multi": true,
+        "name": "node",
+        "query": {
+          "label": "node",
+          "refId": "LokiVariableQueryEditor-VariableQuery",
+          "stream": "{service_name=\"slurm-jobs\"}",
+          "type": 1
+        },
+        "refresh": 2,
+        "type": "query"
+      },
+      {
+        "allValue": ".*",
+        "current": {
+          "text": "All",
+          "value": "$__all"
+        },
+        "datasource": {
+          "type": "loki",
+          "uid": "loki"
+        },
+        "includeAll": true,
+        "label": "Job ID",
+        "multi": true,
+        "name": "job",
+        "query": {
+          "label": "slurm_job_id",
+          "refId": "LokiVariableQueryEditor-VariableQuery",
+          "stream": "{service_name=\"slurm-jobs\", slurm_user=~\"$user\", node=~\"$node\"}",
+          "type": 2
+        },
+        "refresh": 2,
+        "sort": 3,
+        "type": "query"
+      },
+      {
+        "allValue": ".*",
+        "current": {
+          "text": "All",
+          "value": "$__all"
+        },
+        "datasource": {
+          "type": "loki",
+          "uid": "loki"
+        },
+        "includeAll": true,
+        "label": "Partition",
+        "multi": true,
+        "name": "partition",
+        "query": {
+          "label": "slurm_partition",
+          "refId": "LokiVariableQueryEditor-VariableQuery",
+          "stream": "{service_name=\"slurm-jobs\", slurm_component=\"job_event\", slurm_user=~\"$user\"}",
+          "type": 2
+        },
+        "refresh": 2,
+        "sort": 1,
+        "type": "query"
+      },
+      {
+        "allValue": ".*",
+        "current": {
+          "text": "All",
+          "value": "$__all"
+        },
+        "datasource": {
+          "type": "loki",
+          "uid": "loki"
+        },
+        "includeAll": true,
+        "label": "Account",
+        "multi": true,
+        "name": "account",
+        "query": {
+          "label": "slurm_account",
+          "refId": "LokiVariableQueryEditor-VariableQuery",
+          "stream": "{service_name=\"slurm-jobs\", slurm_component=\"job_event\", slurm_user=~\"$user\"}",
+          "type": 2
+        },
+        "refresh": 2,
+        "sort": 1,
+        "type": "query"
+      }
+    ]
+  },
+  "time": {
+    "from": "now-6h",
+    "to": "now"
+  },
+  "timezone": "browser",
+  "title": "__CLUSTER__ - Job Logs",
+  "uid": "slurm-__CLUSTER__-job-logs"
+}

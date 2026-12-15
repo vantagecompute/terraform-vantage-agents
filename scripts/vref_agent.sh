@@ -8,7 +8,9 @@
 preflight
 get_token
 
-fetch_binary vref-agent "$VREF_AGENT_VERSION"
+remember_origin vref-agent vref-agent.timer vref-agent.path vref-agent.service
+keep_image_settings vref-agent "$VREF_DIR/env" "$VREF_KEY_COPY"
+fetch_binary vref-agent "$VREF_AGENT_VERSION" vref_agent_version
 
 # Before anything of vref-agent's changes (the reconciler, installed before it,
 # is not this check's to protect), and whether or not the binary is being

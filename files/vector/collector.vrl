@@ -1,0 +1,8 @@
+# On a compute node: one record of Slurm's relay_io/uds_json plugin per
+# datagram. Anything that is not one is dropped here; the monitoring machine
+# shapes the rest for Loki (receiver.vrl).
+if !is_object(.slurm) || !is_string(.type) || !is_integer(.time) {
+  abort
+}
+del(.source_type)
+del(.timestamp)

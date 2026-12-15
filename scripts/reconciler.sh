@@ -6,11 +6,16 @@
 preflight
 get_token
 
-fetch_binary slurm-accounts-reconciler "$RECONCILER_VERSION"
+# shellcheck disable=SC2034 # read by lib.sh
+RESTART_MARKER="$STATE_DIR/slurm-accounts-reconciler.restart-pending"
+remember_origin slurm-accounts-reconciler slurm-accounts-reconciler.service
+keep_image_settings slurm-accounts-reconciler "$RECONCILER_DIR/env" "$RECONCILER_KEY_COPY" \
+  /etc/systemd/system/slurm-accounts-reconciler.service.d/10-vantage-agents.conf
+fetch_binary slurm-accounts-reconciler "$RECONCILER_VERSION" reconciler_version
 if [ "$NEEDS_INSTALL" = 1 ]; then
   say "installing slurm-accounts-reconciler"
   "$STAGED" systemd-setup
-  CHANGED=1
+  mark_changed
 fi
 record_lock slurm-accounts-reconciler "$RECONCILER_VERSION" "$SHA"
 
@@ -37,15 +42,8 @@ install_file "$HERE/dropin.conf" /etc/systemd/system/slurm-accounts-reconciler.s
 
 # The image's path unit would start the reconciler on its own; the enabled
 # service alone does that here.
-if [ -e /usr/lib/systemd/system/slurm-accounts-reconciler.path ]; then
-  systemctl disable --now slurm-accounts-reconciler.path
-fi
+disable_image_unit slurm-accounts-reconciler.path
 
 systemctl daemon-reload
-systemctl enable slurm-accounts-reconciler.service
-if [ "$CHANGED" = 1 ]; then
-  systemctl restart slurm-accounts-reconciler.service
-else
-  systemctl start slurm-accounts-reconciler.service
-fi
+start_service slurm-accounts-reconciler.service
 say "slurm-accounts-reconciler is installed"

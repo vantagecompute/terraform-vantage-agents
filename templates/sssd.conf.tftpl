@@ -1,0 +1,68 @@
+# Managed by Terraform (module terraform-vantage-agents). Changes are overwritten.
+# The same settings the vantage-sssd Juju charm writes.
+
+[sssd]
+config_file_version = 2
+# ssh stays here rather than socket-activated: socket activation of the ssh
+# responder is fragile, and sss_ssh_authorizedkeys needs it.
+services = nss, pam, ssh
+domains  = ${domain}
+
+[nss]
+debug_level = 3
+# Local system accounts are never looked up in LDAP.
+filter_users = root,ubuntu,slurm,slurmrestd,daemon,bin,sys,sync,games,man,lp,mail,news,uucp,proxy,www-data,backup,list,irc,gnats,nobody,systemd-network,systemd-resolve,messagebus,systemd-timesync,syslog,_apt,tss,uuidd,tcpdump,landscape,pollinate,sshd,fwupd-refresh
+filter_groups = root,ubuntu,slurm,slurmrestd,daemon,bin,sys,adm,tty,disk,lp,mail,news,uucp,man,proxy,kmem,dialout,fax,voice,cdrom,floppy,tape,sudo,audio,dip,www-data,backup,operator,list,irc,src,gnats,shadow,utmp,video,sasl,plugdev,staff,games,users,nogroup,systemd-network,systemd-resolve,messagebus,systemd-timesync,syslog,_apt,tss,uuidd,tcpdump,landscape,pollinate,sshd,fwupd-refresh,netdev,lxd
+
+[pam]
+debug_level = 3
+offline_credentials_expiration = 60
+reconnection_retries = 3
+
+[domain/${domain}]
+debug_level = 3
+id_provider      = ldap
+auth_provider    = ldap
+chpass_provider  = ldap
+access_provider  = ldap
+
+ldap_uri               = ${ldap_uri}
+ldap_search_base       = ${search_base}
+ldap_user_search_base  = ou=People,${search_base}
+ldap_group_search_base = ${search_base}
+
+ldap_default_bind_dn      = ${bind_dn}
+ldap_default_authtok      = ${bind_password}
+ldap_default_authtok_type = password
+
+# Only users granted access to this cluster may log in.
+ldap_access_filter = ${access_filter}
+
+ldap_tls_cacert = /etc/ssl/certs/ca-certificates.crt
+ldap_user_ssh_public_key = sshPublicKey
+
+ldap_user_object_class = posixAccount
+ldap_user_name = uid
+ldap_user_uid_number = uidNumber
+ldap_user_gid_number = gidNumber
+ldap_user_home_directory = homeDirectory
+ldap_user_shell = loginShell
+ldap_user_gecos = cn
+ldap_user_fullname = cn
+# A user listed twice as a member of one group gets a duplicate memberOf, and
+# SSSD then fails to cache that user at all: id works, but
+# sss_ssh_authorizedkeys returns nothing. Point memberOf at an attribute that
+# does not exist; groups still come from the group side (member).
+ldap_user_member_of = vantageNoMemberOf
+
+ldap_group_object_class = groupOfNames
+ldap_group_member       = member
+ldap_group_name         = cn
+ldap_group_gid_number   = gidNumber
+
+cache_credentials = true
+enumerate = false
+entry_cache_timeout = 300
+entry_cache_user_timeout = 300
+entry_cache_group_timeout = 300
+ldap_schema = rfc2307bis

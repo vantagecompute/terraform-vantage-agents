@@ -1,0 +1,31 @@
+# Managed by Terraform (module terraform-vantage-agents). Changes are overwritten.
+# The auth proxy's upstreams. slurmrestd comes first: naming any upstream
+# replaces the proxy's built-in one.
+authproxy:
+  upstreams:
+%{ for u in upstreams ~}
+    ${jsonencode(u.name)}:
+      prefix: ${jsonencode(u.prefix)}
+      target: ${jsonencode(u.target)}
+%{ if u.cafile != "" ~}
+      cafile: ${jsonencode(u.cafile)}
+%{ endif ~}
+%{ if u.pq ~}
+      pq: true
+%{ endif ~}
+%{ if u.token_header != "" ~}
+      tokenheader: ${jsonencode(u.token_header)}
+%{ endif ~}
+%{ if u.omit_cluster ~}
+      omitcluster: true
+%{ endif ~}
+%{ if u.browser_session ~}
+      browsersession: true
+%{ endif ~}
+%{ if u.application ~}
+      application: true
+%{ endif ~}
+%{ if u.login_param != "" ~}
+      loginparam: ${jsonencode(u.login_param)}
+%{ endif ~}
+%{ endfor ~}
