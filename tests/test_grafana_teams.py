@@ -24,17 +24,19 @@ CLUSTER = "terraformtest"
 BAR = Team(id="0c74b106-ff6a-4166-835a-9f65ac0d6e02", name="bar")
 BOO = Team(id="7a1de98a-7f8f-4907-8862-4018ee6e37b2", name="boo")
 OPS = Team(id="dd2f9db4-9922-4fa0-bb82-50064c46135e", name="slurm-operator")
-KINDS_ALL = [
+METRIC_KINDS = [
     "cluster-overview",
     "partitions",
     "nodes",
     "jobs",
+    "jobs-user-activity",
     "scheduler",
     "users-accounts",
-    "job-profiling",
-    "cluster-logging",
-    "job-logs",
 ]
+LOG_KINDS = ["cluster-logging", "logs-overview", "logs-components", "job-logs"]
+KINDS_ALL = [*METRIC_KINDS, "job-profiling", *LOG_KINDS]
+#: The console's SLURM_DASHBOARD_KINDS (vantage-ui src/commons/helpers/grafanaTeamFolder.ts).
+CONSOLE_KINDS = [*METRIC_KINDS, "job-profiling", "cluster-logging", "logs-overview", "logs-components"]
 
 TESTS = []
 
@@ -141,7 +143,7 @@ def uids(kinds):
 def owner_gets_vdeployers_tree():
     g = FakeGrafana([BAR, OPS])
     r = sd.publish_slurm_dashboards(g, [BAR, OPS], CLIENT, "bar")
-    assert r.owner_missing == "" and r.dashboards_published == 9 and r.dashboard_folders_created == 2, r
+    assert r.owner_missing == "" and r.dashboards_published == len(KINDS_ALL) and r.dashboard_folders_created == 2, r
     assert r.dashboards_folder == "0c74b106-slurm-terraformtest", r
     assert g.tree() == {
         "vantage-administrator": ("Administrator", None, []),
@@ -157,7 +159,17 @@ def owner_gets_vdeployers_tree():
     # A second tick writes nothing.
     writes = g.writes
     r = sd.publish_slurm_dashboards(g, [BAR, OPS], CLIENT, "bar")
-    assert g.writes == writes and r.dashboards_unchanged == 9 and r.dashboards_published == 0, r
+    assert g.writes == writes and r.dashboards_unchanged == len(KINDS_ALL) and r.dashboards_published == 0, r
+
+
+@test
+def a_uid_grafana_would_refuse_is_skipped():
+    # A 16-character name: slurm-<name>-jobs-user-activity is 41 characters, the rest fit.
+    g = FakeGrafana([BAR])
+    r = sd.publish_slurm_dashboards(g, [BAR], "charmed-hpc-mikr-5bae79c7-1a10-49cd-9e74-41448c4d9439", "")
+    assert r.dashboards_skipped == 1 and r.dashboards_published == len(KINDS_ALL) - 1, r
+    assert "slurm-charmed-hpc-mikr-jobs-user-activity" not in g.boards
+    assert all(len(uid) <= 40 for uid in g.boards), sorted(g.boards)
 
 
 @test
@@ -170,16 +182,23 @@ def titles_and_links_are_vdeployers():
         "slurm-terraformtest-partitions": "terraformtest - Partitions Deep Dive",
         "slurm-terraformtest-nodes": "terraformtest - Node Health & Resources",
         "slurm-terraformtest-jobs": "terraformtest - Job Analytics",
+        "slurm-terraformtest-jobs-user-activity": "terraformtest - Jobs User Activity",
         "slurm-terraformtest-scheduler": "terraformtest - Scheduler & Backfill",
         "slurm-terraformtest-users-accounts": "terraformtest - Users & Accounts",
         "slurm-terraformtest-job-profiling": "terraformtest - Job Profiling",
         "slurm-terraformtest-cluster-logging": "terraformtest - Cluster Logging",
+        "slurm-terraformtest-logs-overview": "terraformtest - Logs Overview",
+        "slurm-terraformtest-logs-components": "terraformtest - Logs by Component",
         "slurm-terraformtest-job-logs": "terraformtest - Job Logs",
     }, titles
+    # As in vdeployer: the metric boards and Job Logs link to Cluster Logging; the boards
+    # its other components build carry no links.
+    linkless = ("cluster-logging", "jobs-user-activity", "logs-overview", "logs-components")
     for uid, b in g.boards.items():
-        if uid.endswith("-cluster-logging"):
-            continue
         links = b["dashboard"].get("links") or []
+        if uid.removeprefix("slurm-terraformtest-") in linkless:
+            assert links == [], (uid, links)
+            continue
         assert [link["url"] for link in links] == ["/d/slurm-terraformtest-cluster-logging"], (uid, links)
 
 
@@ -226,7 +245,7 @@ def owner_change_moves_boards_and_prunes_old_folders():
     g = FakeGrafana([BAR, BOO])
     sd.publish_slurm_dashboards(g, [BAR, BOO], CLIENT, "bar")
     r = sd.publish_slurm_dashboards(g, [BAR, BOO], CLIENT, "boo")
-    assert r.dashboards_published == 9 and r.dashboard_folders_created == 2 and r.dashboard_folders_removed == 2, r
+    assert r.dashboards_published == len(KINDS_ALL) and r.dashboard_folders_created == 2 and r.dashboard_folders_removed == 2, r
     tree = g.tree()
     assert "0c74b106-slurm" not in tree and "0c74b106-slurm-terraformtest" not in tree, tree
     assert tree["7a1de98a-slurm-terraformtest"] == ("terraformtest", "7a1de98a-slurm", uids(KINDS_ALL)), tree
@@ -265,7 +284,7 @@ def a_folder_grafana_will_not_delete_is_kept_and_the_pass_goes_on():
     sd.publish_slurm_dashboards(g, [BAR, BOO], CLIENT, "bar")
     g.refuse_delete.add("0c74b106-slurm-terraformtest")
     r = sd.publish_slurm_dashboards(g, [BAR, BOO], CLIENT, "boo")
-    assert r.dashboard_folders_removed == 0 and r.dashboards_published == 9, r
+    assert r.dashboard_folders_removed == 0 and r.dashboards_published == len(KINDS_ALL), r
     assert "0c74b106-slurm-terraformtest" in g.folders and "0c74b106-slurm" in g.folders
 
 
@@ -273,13 +292,13 @@ def a_folder_grafana_will_not_delete_is_kept_and_the_pass_goes_on():
 def boards_follow_the_data_sources():
     g = FakeGrafana([BAR], datasources=("prometheus",))
     sd.publish_slurm_dashboards(g, [BAR], CLIENT, "")
-    assert sorted(g.boards) == uids(KINDS_ALL[:6]), sorted(g.boards)
+    assert sorted(g.boards) == uids(METRIC_KINDS), sorted(g.boards)
     g.datasources |= {"influxdb", "loki"}
     sd.publish_slurm_dashboards(g, [BAR], CLIENT, "")
     assert sorted(g.boards) == uids(KINDS_ALL), sorted(g.boards)
     g.datasources -= {"loki"}
     r = sd.publish_slurm_dashboards(g, [BAR], CLIENT, "")
-    assert r.dashboards_removed == 2 and sorted(g.boards) == uids(KINDS_ALL[:7]), (r, sorted(g.boards))
+    assert r.dashboards_removed == len(LOG_KINDS) and sorted(g.boards) == uids([*METRIC_KINDS, "job-profiling"]), (r, sorted(g.boards))
 
 
 @test
@@ -304,10 +323,16 @@ def shipped_boards_are_well_formed():
     names = sorted(f[:-5] for f in os.listdir(folder) if f.endswith(".json"))
     assert names == sorted(KINDS_ALL), names
     assert list(sd.KINDS) == KINDS_ALL
+    # Every board the console links to is published.
+    assert set(CONSOLE_KINDS) <= set(sd.KINDS), set(CONSOLE_KINDS) - set(sd.KINDS)
     for kind in KINDS_ALL:
         board = json.load(open(os.path.join(folder, f"{kind}.json")))
         assert board["uid"] == f"slurm-__CLUSTER__-{kind}", board["uid"]
         ids = [p["id"] for p in _panels(board)]
+        text = json.dumps(board)
+        # Loki here holds this cluster's logs alone, as service slurm-jobs; no pod or namespace.
+        for k8s_only in ('slurm=\\"true\\"', "namespace=", "__NAMESPACE__", "influxdb-"):
+            assert k8s_only not in text, (kind, k8s_only)
         assert len(ids) == len(set(ids)), (kind, ids)
 
 

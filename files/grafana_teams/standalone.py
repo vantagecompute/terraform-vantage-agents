@@ -1,6 +1,7 @@
 """Provide the monitoring host's dashboard inventory to the LDAP reconciler."""
 
 import json
+import logging
 import os
 import subprocess
 from pathlib import Path
@@ -10,6 +11,8 @@ from grafana_teams import slurm_dashboards as boards
 ROOT = Path("/etc/vantage/grafana-reconciler")
 BINARY = "/usr/bin/vantage-grafana-reconciler"
 SERVICE = "vantage-grafana-reconciler.service"
+
+logger = logging.getLogger(__name__)
 
 
 def inventory(grafana, teams, client_id, owner_name):
@@ -22,8 +25,13 @@ def inventory(grafana, teams, client_id, owner_name):
         profiling=grafana.datasource_exists(boards.INFLUXDB_DATASOURCE_UID),
         logs=grafana.datasource_exists(boards.LOKI_DATASOURCE_UID),
     )
-    if not desired or any(len(uid) > 40 for uid in desired):
-        raise ValueError("empty inventory or dashboard UID longer than 40 characters")
+    # As the Python writer does: a board whose uid Grafana would refuse is left out and
+    # reported, and the others are still handed over.
+    for uid in [uid for uid in desired if not boards.uid_fits(uid)]:
+        logger.warning("grafana_teams: dashboard uid %r is longer than 40 characters; not exported", uid)
+        del desired[uid]
+    if not desired:
+        raise ValueError("empty dashboard inventory")
     files = {}
     declarations = []
     for index, dashboard in enumerate(desired.values()):
