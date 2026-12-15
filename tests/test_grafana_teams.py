@@ -334,6 +334,14 @@ def shipped_boards_are_well_formed():
         for k8s_only in ('slurm=\\"true\\"', "namespace=", "__NAMESPACE__", "influxdb-"):
             assert k8s_only not in text, (kind, k8s_only)
         assert len(ids) == len(set(ids)), (kind, ids)
+    # Profiling samples are 10 to 30 s apart: short ranges must still draw them.
+    for path in (os.path.join(folder, "job-profiling.json"),
+                 os.path.join(HERE, "..", "files", "grafana", "dashboards", "job_profiling.json")):
+        series = [p for p in _panels(json.load(open(path))) if p["type"] == "timeseries"]
+        assert len(series) == 9, (path, len(series))
+        for p in series:
+            custom = p["fieldConfig"]["defaults"]["custom"]
+            assert custom["spanNulls"] == 120000 and custom["showPoints"] == "auto", (path, p["id"], custom)
 
 
 failed = 0

@@ -9,8 +9,7 @@ SlurmClusterLoggingDashboardComponent, SlurmLogsDashboardComponent) for a
 cluster named ``__CLUSTER__`` (the sync puts the real name in every string).
 vdeployer's Job Logs board is left out: it is this module's own job-logs
 board, adapted to Kubernetes, and vdeployer builds it for this exporter only
-when asked to. Three things differ on this platform and are rewritten here,
-nothing else:
+when asked to. Three things differ on this platform and are rewritten here:
 
 * InfluxDB: vdeployer runs one per cluster (uid ``influxdb-<cluster>``); this
   module provisions one, uid ``influxdb``.
@@ -20,6 +19,9 @@ nothing else:
   vdeployer's log shipper adds and this one has no pods to add it from.
   The logs boards select by ``slurm="true"`` alone, so that becomes the scope too.
 * Log volume split: by ``node`` (the machine) where vdeployer splits by pod.
+
+One display setting is changed as well, on the InfluxDB (job profiling)
+panels: see ``SPARSE_SAMPLES``.
 
 Panel ids, uids, titles, variables and layout are vdeployer's, so a console
 link or an embedded panel (``/d-solo/<uid>?panelId=<n>``) is the same on
@@ -61,6 +63,37 @@ REWRITES = (
     (f"InfluxDB ({CLUSTER})", "influxdb"),
 )
 
+# Slurm's acct_gather_profile/influxdb writes one whole-second sample per
+# JobAcctGatherFrequency task= period (30 s by default, 10 s with
+# --acctg-freq=task=10). The panels bucket by $__interval with fill(null), and
+# on a short range $__interval is far below that (500ms on a 6 minute window),
+# so every sample sits alone between empty buckets. With vdeployer's
+# spanNulls false and showPoints never, Grafana then draws nothing while the
+# legend still has values. Join gaps under 2 minutes (a job's start and end
+# stay edges; idle time between jobs on a host still breaks the line), and
+# draw a sample that is still alone as a point.
+SPARSE_SAMPLES = {"spanNulls": 120000, "showPoints": "auto"}
+JOB_LOGS_NOTE = "job-logs.json is this module's own (per-user job output with Slurm field filters), not vdeployer's."
+
+
+def _panels(panels):
+    for panel in panels:
+        yield panel
+        yield from _panels(panel.get("panels", []))
+
+
+def _is_influxdb(panel) -> bool:
+    sources = [panel.get("datasource")] + [t.get("datasource") for t in panel.get("targets", [])]
+    return any(isinstance(s, dict) and s.get("type") == "influxdb" for s in sources)
+
+
+def _join_sparse_samples(board: dict) -> dict:
+    for panel in _panels(board.get("panels", [])):
+        if panel.get("type") == "timeseries" and _is_influxdb(panel):
+            config = panel.setdefault("fieldConfig", {}).setdefault("defaults", {})
+            config.setdefault("custom", {}).update(SPARSE_SAMPLES)
+    return board
+
 
 def _rewrite(value):
     if isinstance(value, str):
@@ -95,7 +128,7 @@ def boards() -> list[tuple[str, dict]]:
         + logging.get_dashboards()
         + logs.get_dashboards()
     )
-    return [(uid.removeprefix(f"slurm-{CLUSTER}-"), _rewrite(board)) for uid, _folder, board in built]
+    return [(uid.removeprefix(f"slurm-{CLUSTER}-"), _join_sparse_samples(_rewrite(board))) for uid, _folder, board in built]
 
 
 def main(out_dir: str, commit: str) -> int:
@@ -112,6 +145,7 @@ def main(out_dir: str, commit: str) -> int:
         " SlurmClusterLoggingDashboardComponent and SlurmLogsDashboardComponent,"
         " exported by tools/export_slurm_dashboards.py\n"
         f"kinds: {', '.join(kinds)}\n"
+        f"{JOB_LOGS_NOTE}\n"
     )
     print("\n".join(kinds))
     return 0
