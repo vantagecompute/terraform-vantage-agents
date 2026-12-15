@@ -179,9 +179,11 @@ locals {
         url  = "http://127.0.0.1:9090", isDefault = true, editable = false
       }],
       var.job_profiling ? [{
-        name           = "influxdb", uid = "influxdb", type = "influxdb", access = "proxy"
-        url            = "http://127.0.0.1:8086", database = local.influx_db, user = "grafana"
-        isDefault      = false, editable = false, jsonData = { httpMode = "POST" }
+        name      = "influxdb", uid = "influxdb", type = "influxdb", access = "proxy"
+        url       = "http://127.0.0.1:8086", database = local.influx_db, user = "grafana"
+        isDefault = false, editable = false
+        # Floor $__interval at 10 s: profiling samples arrive 10 to 30 s apart.
+        jsonData       = { httpMode = "POST", timeInterval = "10s" }
         secureJsonData = { password = local.influx_grafana_password }
       }] : [],
       # Through the gate, never Loki itself: the gate picks the tenants.

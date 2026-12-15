@@ -53,8 +53,8 @@
       "scaleDistribution": {
        "type": "linear"
       },
-      "showPoints": "never",
-      "spanNulls": false,
+      "showPoints": "auto",
+      "spanNulls": 120000,
       "stacking": {
        "group": "A",
        "mode": "none"
@@ -147,8 +147,8 @@
       "scaleDistribution": {
        "type": "linear"
       },
-      "showPoints": "never",
-      "spanNulls": false,
+      "showPoints": "auto",
+      "spanNulls": 120000,
       "stacking": {
        "group": "A",
        "mode": "none"
@@ -241,8 +241,8 @@
       "scaleDistribution": {
        "type": "linear"
       },
-      "showPoints": "never",
-      "spanNulls": false,
+      "showPoints": "auto",
+      "spanNulls": 120000,
       "stacking": {
        "group": "A",
        "mode": "none"
@@ -335,8 +335,8 @@
       "scaleDistribution": {
        "type": "linear"
       },
-      "showPoints": "never",
-      "spanNulls": false,
+      "showPoints": "auto",
+      "spanNulls": 120000,
       "stacking": {
        "group": "A",
        "mode": "none"
@@ -429,8 +429,8 @@
       "scaleDistribution": {
        "type": "linear"
       },
-      "showPoints": "never",
-      "spanNulls": false,
+      "showPoints": "auto",
+      "spanNulls": 120000,
       "stacking": {
        "group": "A",
        "mode": "none"
@@ -536,8 +536,8 @@
       "scaleDistribution": {
        "type": "linear"
       },
-      "showPoints": "never",
-      "spanNulls": false,
+      "showPoints": "auto",
+      "spanNulls": 120000,
       "stacking": {
        "group": "A",
        "mode": "none"
@@ -630,8 +630,8 @@
       "scaleDistribution": {
        "type": "linear"
       },
-      "showPoints": "never",
-      "spanNulls": false,
+      "showPoints": "auto",
+      "spanNulls": 120000,
       "stacking": {
        "group": "A",
        "mode": "none"
@@ -737,8 +737,8 @@
       "scaleDistribution": {
        "type": "linear"
       },
-      "showPoints": "never",
-      "spanNulls": false,
+      "showPoints": "auto",
+      "spanNulls": 120000,
       "stacking": {
        "group": "A",
        "mode": "none"
@@ -831,8 +831,8 @@
       "scaleDistribution": {
        "type": "linear"
       },
-      "showPoints": "never",
-      "spanNulls": false,
+      "showPoints": "auto",
+      "spanNulls": 120000,
       "stacking": {
        "group": "A",
        "mode": "none"
